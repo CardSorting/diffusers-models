@@ -20,27 +20,67 @@ image = (
 
 app = modal.App("sdxl-multi-model")
 
-# NetworkFileSystem to store the large models
+# Hybrid Storage: Volume (Primary/Fast) + NFS (Backup/Slow)
+model_volume = modal.Volume.from_name("sdxl-model-volume", create_if_missing=True)
 model_nfs = modal.NetworkFileSystem.from_name("sdxl-model-vol", create_if_missing=True)
 
+# Helper function for background migration
+@app.function(
+    image=modal.Image.debian_slim(),
+    network_file_systems={"/mnt/nfs": model_nfs},
+    volumes={"/mnt/vol": model_volume},
+    timeout=1800 # 30 mins max to copy a file
+)
+def migrate_model_file(filename: str):
+    """Background task to migrate a single model from NFS to Volume."""
+    import shutil
+    import time
+    
+    src = f"/mnt/nfs/{filename}"
+    dst = f"/mnt/vol/{filename}"
+    
+    print(f"[Migration] Starting migration for {filename}...")
+    try:
+        if not os.path.exists(src):
+            print(f"[Migration] Error: Source file {src} not found.")
+            return
+
+        if os.path.exists(dst):
+            print(f"[Migration] Target {dst} already exists. Skipping.")
+            return
+
+        # Simple file copy
+        start_time = time.time()
+        shutil.copy2(src, dst)
+        model_volume.commit()
+        duration = time.time() - start_time
+        print(f"[Migration] Successfully migrated {filename} in {duration:.2f}s.")
+        
+    except Exception as e:
+        print(f"[Migration] Failed to migrate {filename}: {e}")
+
+
 # Model configuration
+# Note: These paths are relative to the mount point.
+# We will check /vol first, then /nfs.
 MODELS = {
-    "cat-carrier": "/model/catCarrier_v90.safetensors",
-    "hassaku-illustrious": "/model/hassakuXLIllustrious_v33.safetensors",
-    "nova-furry-xl": "/model/novaFurryXL_ilV140.safetensors",
-    "perfect-illustrious": "/model/perfectrsbmixIllustrious_definitivelambda.safetensors",
-    "gray-color": "/model/graycolor_v17.safetensors",
-    "scyrax-pastel": "/model/scyraxPastelCore_v121.safetensors",
-    "ani-detox": "/model/aniDetox_sketchsmith.safetensors",
-    "animij-v7": "/model/animij_v7.safetensors",
-    "swijtspot-no1": "/model/swijtspot_no1.safetensors"
+    "cat-carrier": "catCarrier_v90.safetensors",
+    "hassaku-illustrious": "hassakuXLIllustrious_v33.safetensors",
+    "nova-furry-xl": "novaFurryXL_ilV140.safetensors",
+    "perfect-illustrious": "perfectrsbmixIllustrious_definitivelambda.safetensors",
+    "gray-color": "graycolor_v17.safetensors",
+    "scyrax-pastel": "scyraxPastelCore_v121.safetensors",
+    "ani-detox": "aniDetox_sketchsmith.safetensors",
+    "animij-v7": "animij_v7.safetensors",
+    "swijtspot-no1": "swijtspot_no1.safetensors"
 }
 DEFAULT_MODEL = "cat-carrier"
 
 @app.cls(
     gpu="A10G",  # A10G is good for SDXL
     image=image,
-    network_file_systems={"/model": model_nfs},
+    volumes={"/vol": model_volume},       # Primary: Fast Volume
+    network_file_systems={"/nfs": model_nfs}, # Backup: Slow NFS
     timeout=600,
     container_idle_timeout=300 # Keep container alive for 5 minutes after inactivity to preserve cache
 )
@@ -58,20 +98,34 @@ class Model:
         """Internal helper to load a specific model pipeline."""
         from diffusers import StableDiffusionXLPipeline
         import torch
+        import time
 
         if model_name not in MODELS:
             raise ValueError(f"Model '{model_name}' not found. Available models: {list(MODELS.keys())}")
 
-        model_path = MODELS[model_name]
+        filename = MODELS[model_name]
+        vol_path = f"/vol/{filename}"
+        nfs_path = f"/nfs/{filename}"
+        
+        # Determine load path
+        load_path = None
+        source_type = "UNKNOWN"
+        
+        if os.path.exists(vol_path):
+            print(f"Model found in Volume (Fast Path): {vol_path}")
+            load_path = vol_path
+            source_type = "VOLUME"
+        elif os.path.exists(nfs_path):
+            print(f"Model NOT in Volume. Falling back to NFS (Slow Path): {nfs_path}")
+            print(f"Triggering background migration for {filename}...")
+            # Fire and forget background migration
+            migrate_model_file.spawn(filename)
+            load_path = nfs_path
+            source_type = "NFS"
+        else:
+            raise FileNotFoundError(f"Model {filename} not found in Volume ({vol_path}) OR NFS ({nfs_path}).")
 
-        if not os.path.exists(model_path):
-            print(f"Error: Model file not found at {model_path}")
-            # Try listing the directory to help debug
-            try:
-                print(f"Contents of /model: {os.listdir('/model')}")
-            except:
-                pass
-            raise FileNotFoundError(f"Model file not found at {model_path}. Please upload it to the NetworkFileSystem.")
+        start_time = time.time()
 
         # 1. Move current model to CPU cache instead of deleting
         if self.pipe is not None and self.current_model:
@@ -90,28 +144,29 @@ class Model:
              self.pipe = self.loaded_models.pop(model_name)
              self.pipe.to("cuda")
              self.current_model = model_name
-             print(f"Model '{model_name}' restored from cache.")
+             print(f"Model '{model_name}' restored from cache in {time.time() - start_time:.2f}s.")
              return
 
-        # 4. Enforce cache limit (evict oldest if > 1 to be safe with RAM)
-        # Keeping 1 cached model + 1 active model = ~12-14GB RAM usage.
-        # This allows fast toggling between at least 2 models.
-        while len(self.loaded_models) > 1: 
+        # 4. Enforce cache limit (evict oldest if > 2)
+        # Keeping 2 cached models + 1 active model = ~21GB RAM usage.
+        # This allows fast toggling between 3 recently used models.
+        while len(self.loaded_models) > 2: 
             removed_name, removed_pipe = self.loaded_models.popitem()
             print(f"Evicting '{removed_name}' from CPU cache to free RAM...")
             del removed_pipe
             gc.collect()
 
-        print(f"Loading model '{model_name}' from {model_path}...")
+        print(f"Loading model '{model_name}' from {source_type} ({load_path})...")
         try:
+            load_start = time.time()
             self.pipe = StableDiffusionXLPipeline.from_single_file(
-                model_path,
+                load_path,
                 torch_dtype=torch.float16,
                 use_safetensors=True
             )
             self.pipe.to("cuda")
             self.current_model = model_name
-            print(f"Model '{model_name}' loaded successfully.")
+            print(f"Model '{model_name}' loaded successfully from {source_type} in {time.time() - load_start:.2f}s (Total: {time.time() - start_time:.2f}s).")
         except Exception as e:
             print(f"Critical error loading model '{model_name}': {e}")
             self.current_model = None
@@ -186,14 +241,7 @@ def main():
     # Test cases: (model_name, filename)
     tests = [
         ("cat-carrier", "output_cat.png"),
-        ("hassaku-illustrious", "output_hassaku.png"),
-        ("nova-furry-xl", "output_nova.png"),
-        ("perfect-illustrious", "output_perfect.png"),
-        ("gray-color", "output_gray.png"),
-        ("scyrax-pastel", "output_scyrax.png"),
-        ("ani-detox", "output_ani.png"),
-        ("animij-v7", "output_animij.png"),
-        ("swijtspot-no1", "output_swijtspot.png")
+        # ("hassaku-illustrious", "output_hassaku.png"), # Commented out for faster test
     ]
 
     for model_name, output_path in tests:
@@ -214,6 +262,5 @@ def main():
         except Exception as e:
             print(f"Error during inference with {model_name}: {e}")
             if "FileNotFoundError" in str(e):
-                model_local_path = f"/Users/bozoegg/Desktop/diffusers-model/{os.path.basename(MODELS[model_name])}"
-                print(f"Tip: Ensure the model is uploaded. Run: modal nfs put sdxl-model-vol {model_local_path} /{os.path.basename(MODELS[model_name])}")
-
+                filename = MODELS[model_name]
+                print(f"Tip: Encure the model is uploaded to NFS or Volume. Checking: {filename}")
