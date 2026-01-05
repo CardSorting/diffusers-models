@@ -111,19 +111,32 @@ class Model:
         load_path = None
         source_type = "UNKNOWN"
         
+        # Check Volume first (Fast Path)
         if os.path.exists(vol_path):
-            print(f"Model found in Volume (Fast Path): {vol_path}")
-            load_path = vol_path
-            source_type = "VOLUME"
-        elif os.path.exists(nfs_path):
-            print(f"Model NOT in Volume. Falling back to NFS (Slow Path): {nfs_path}")
-            print(f"Triggering background migration for {filename}...")
-            # Fire and forget background migration
-            migrate_model_file.spawn(filename)
-            load_path = nfs_path
-            source_type = "NFS"
-        else:
-            raise FileNotFoundError(f"Model {filename} not found in Volume ({vol_path}) OR NFS ({nfs_path}).")
+            # Validation: Check file size (e.g. < 100MB is definitely corrupt for SDXL)
+            try:
+                size = os.path.getsize(vol_path)
+                if size < 100 * 1024 * 1024: # 100MB
+                    print(f"[Warning] File {vol_path} is too small ({size} bytes). Deleting corrupt file.")
+                    os.remove(vol_path)
+                else:
+                    print(f"Model found in Volume (Fast Path): {vol_path}")
+                    load_path = vol_path
+                    source_type = "VOLUME"
+            except Exception as e:
+                print(f"[Warning] Error checking volume file: {e}")
+
+        # Fallback to NFS if Volume failed or file was deleted
+        if load_path is None:
+            if os.path.exists(nfs_path):
+                print(f"Model NOT in Volume. Falling back to NFS (Slow Path): {nfs_path}")
+                print(f"Triggering background migration for {filename}...")
+                # Fire and forget background migration
+                migrate_model_file.spawn(filename)
+                load_path = nfs_path
+                source_type = "NFS"
+            else:
+                raise FileNotFoundError(f"Model {filename} not found in Volume ({vol_path}) OR NFS ({nfs_path}).")
 
         start_time = time.time()
 
@@ -169,6 +182,15 @@ class Model:
             print(f"Model '{model_name}' loaded successfully from {source_type} in {time.time() - load_start:.2f}s (Total: {time.time() - start_time:.2f}s).")
         except Exception as e:
             print(f"Critical error loading model '{model_name}': {e}")
+            
+            # Logic: If loading from Volume failed, it's likely corrupt. Delete it so next run works.
+            if source_type == "VOLUME":
+                print(f"[Recovery] Loading from Volume failed. Deleting corrupt file {vol_path} to force re-download.")
+                try:
+                    os.remove(vol_path)
+                except Exception as del_e:
+                    print(f"Failed to delete corrupt file: {del_e}")
+            
             self.current_model = None
             raise e
 
