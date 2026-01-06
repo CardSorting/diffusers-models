@@ -82,7 +82,7 @@ DEFAULT_MODEL = "cat-carrier"
     volumes={"/vol": model_volume},       # Primary: Fast Volume
     network_file_systems={"/nfs": model_nfs}, # Backup: Slow NFS
     timeout=600,
-    container_idle_timeout=300, # Keep container alive for 5 minutes after inactivity to preserve cache
+    scaledown_window=300, # Keep container alive for 5 minutes after inactivity to preserve cache
     enable_memory_snapshot=True
 )
 class Model:
@@ -177,7 +177,6 @@ class Model:
                 load_path,
                 torch_dtype=torch.float16,
                 use_safetensors=True
-            )
             )
             if not defer_gpu_move:
                 self.pipe.to("cuda")
