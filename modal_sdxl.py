@@ -82,7 +82,8 @@ DEFAULT_MODEL = "cat-carrier"
     volumes={"/vol": model_volume},       # Primary: Fast Volume
     network_file_systems={"/nfs": model_nfs}, # Backup: Slow NFS
     timeout=600,
-    container_idle_timeout=300 # Keep container alive for 5 minutes after inactivity to preserve cache
+    container_idle_timeout=300, # Keep container alive for 5 minutes after inactivity to preserve cache
+    enable_memory_snapshot=True
 )
 class Model:
     @modal.enter()
@@ -92,9 +93,9 @@ class Model:
         self.current_model = None
         self.pipe = None
         self.loaded_models = {} # Cache for models in CPU RAM
-        self._load_model_pipeline(DEFAULT_MODEL)
+        self._load_model_pipeline(DEFAULT_MODEL, defer_gpu_move=True)
 
-    def _load_model_pipeline(self, model_name: str):
+    def _load_model_pipeline(self, model_name: str, defer_gpu_move: bool = False):
         """Internal helper to load a specific model pipeline."""
         from diffusers import StableDiffusionXLPipeline
         import torch
@@ -177,9 +178,12 @@ class Model:
                 torch_dtype=torch.float16,
                 use_safetensors=True
             )
-            self.pipe.to("cuda")
+            )
+            if not defer_gpu_move:
+                self.pipe.to("cuda")
             self.current_model = model_name
-            print(f"Model '{model_name}' loaded successfully from {source_type} in {time.time() - load_start:.2f}s (Total: {time.time() - start_time:.2f}s).")
+            device_status = "CPU (Deferred)" if defer_gpu_move else "GPU"
+            print(f"Model '{model_name}' loaded successfully from {source_type} in {time.time() - load_start:.2f}s (Total: {time.time() - start_time:.2f}s). Device: {device_status}")
         except Exception as e:
             print(f"Critical error loading model '{model_name}': {e}")
             
@@ -227,7 +231,15 @@ class Model:
 
         # Synchronize access to the pipeline and model switching
         with self.lock:
+            # Check if model needs to be moved to GPU (restored from snapshot)
+            if self.pipe is not None and self.pipe.device.type == "cpu":
+                print(f"Moving model '{self.current_model}' from CPU to GPU (Post-Snapshot Init)...")
+                move_start = time.time()
+                self.pipe.to("cuda")
+                print(f"Moved to GPU in {time.time() - move_start:.2f}s.")
+
             # Switch model if necessary
+
             if self.current_model != model_name or self.pipe is None:
                 print(f"Switching from '{self.current_model}' to '{model_name}'...")
                 self._load_model_pipeline(model_name)
