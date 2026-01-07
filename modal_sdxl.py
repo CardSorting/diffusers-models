@@ -224,6 +224,7 @@ class Model:
         from diffusers import EulerAncestralDiscreteScheduler, DPMSolverMultistepScheduler
         import torch
         import nova_utils
+        import time
 
         # Apply Nova Furry specific prompt logic
         if model_name == "nova-furry-xl":
