@@ -17,6 +17,7 @@ image = (
         "fastapi[standard]"
     )
     .add_local_file("nova_utils.py", "/root/nova_utils.py")
+    .add_local_file("miaomiao_utils.py", "/root/miaomiao_utils.py")
 )
 
 app = modal.App("sdxl-multi-model")
@@ -200,7 +201,7 @@ class Model:
             raise e
 
     @modal.fastapi_endpoint(docs=True)
-    def web_inference(self, prompt: str, model: str = DEFAULT_MODEL, negative_prompt: str = "", steps: int = 30, cfg: float = 7.0, scheduler: str = "Euler a"):
+    def web_inference(self, prompt: str, model: str = DEFAULT_MODEL, negative_prompt: str = "", steps: int = 30, cfg: float = 7.0, scheduler: str = "Euler a", width: int = None, height: int = None):
         """
         Web endpoint for inference.
         Usage: GET /web_inference?prompt=...&model=hassaku-illustrious
@@ -213,23 +214,49 @@ class Model:
             negative_prompt=negative_prompt,
             steps=steps,
             cfg=cfg,
-            scheduler=scheduler
+            scheduler=scheduler,
+            width=width,
+            height=height
         )
 
         return Response(content=image_bytes, media_type="image/png")
 
     @modal.method()
-    def run_inference(self, prompt: str, model_name: str = DEFAULT_MODEL, negative_prompt: str = "", steps: int = 30, cfg: float = 7.0, scheduler: str = "Euler a") -> bytes:
+    def run_inference(self, prompt: str, model_name: str = DEFAULT_MODEL, negative_prompt: str = "", steps: int = 30, cfg: float = 7.0, scheduler: str = "Euler a", width: int = None, height: int = None) -> bytes:
         """Run inference on the specified model."""
         from diffusers import EulerAncestralDiscreteScheduler, DPMSolverMultistepScheduler
         import torch
         import nova_utils
+        import miaomiao_utils
         import time
+
+        # Set default resolution if not provided
+        target_width = width or 1024
+        target_height = height or 1024
 
         # Apply Nova Furry specific prompt logic
         if model_name == "nova-furry-xl":
             prompt, negative_prompt = nova_utils.get_nova_prompts(prompt, negative_prompt)
             print(f"Applied Nova Furry prompts. New prompt: {prompt[:50]}...")
+        
+        # Apply MiaoMiao Harem specific logic
+        elif model_name == "miaomiao-harem":
+            prompt, negative_prompt = miaomiao_utils.get_miaomiao_prompts(prompt, negative_prompt)
+            print(f"Applied MiaoMiao prompts. New prompt: {prompt[:50]}...")
+            
+            # Apply recommended config if using defaults (likely user didn't specify)
+            # or if width/height are None (user didn't specify)
+            config = miaomiao_utils.get_miaomiao_config()
+            
+            if width is None and height is None:
+                target_width = config["width"]
+                target_height = config["height"]
+                print(f"Using recommended resolution for MiaoMiao: {target_width}x{target_height}")
+            
+            # If cfg is default 7.0, switch to recommended 5.0
+            if cfg == 7.0:
+                cfg = config["cfg"]
+                print(f"adjusted CFG to recommended: {cfg}")
 
         # Synchronize access to the pipeline and model switching
         with self.lock:
@@ -262,6 +289,8 @@ class Model:
                     negative_prompt=negative_prompt,
                     num_inference_steps=steps,
                     guidance_scale=cfg,
+                    width=target_width,
+                    height=target_height,
                 ).images[0]
 
             # Convert to bytes
