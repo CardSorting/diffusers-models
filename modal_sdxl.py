@@ -8,6 +8,7 @@ import time
 # Define the image with necessary dependencies
 image = (
     modal.Image.debian_slim()
+    .apt_install("libgl1", "libglib2.0-0")
     .pip_install(
         "diffusers",
         "transformers",
@@ -252,6 +253,19 @@ class Model:
         import nova_utils
         import time
 
+        # PATCH: Fix for basicsr/torchvision incompatibility (Must be before any basicsr imports)
+        # basicsr uses 'from torchvision.transforms.functional_tensor import ...' which was removed in torch 0.17+
+        # We patch it by mapping the old module name to the new 'functional' module.
+        import sys
+        try:
+            import torchvision.transforms.functional as F
+            sys.modules["torchvision.transforms.functional_tensor"] = F
+            import torchvision.transforms
+            if not hasattr(torchvision.transforms, "functional_tensor"):
+                torchvision.transforms.functional_tensor = F
+        except ImportError:
+            pass # Should not happen if torch is installed
+
         # Set default resolution if not provided
         target_width = width or 1024
         target_height = height or 1024
@@ -352,6 +366,13 @@ class Model:
                 # 2. Hires Fix Pass (Upscale + Img2Img)
                 if do_hires_fix:
                     from diffusers import StableDiffusionXLImg2ImgPipeline
+                    
+                    # PATCH: Fix for basicsr/torchvision incompatibility
+                    import torchvision.transforms.functional as F
+                    import torchvision.transforms
+                    if not hasattr(torchvision.transforms, 'functional_tensor'):
+                        torchvision.transforms.functional_tensor = F
+                    
                     from realesrgan import RealESRGANer
                     from basicsr.archs.rrdbnet_arch import RRDBNet
                     import numpy as np
@@ -433,18 +454,22 @@ def main():
     """Test the models locally."""
     prompt = "high quality photo of a cat carrier"
     
-    # Test cases: (model_name, filename)
+    # Test cases: (model_name, filename, override_prompt)
+    # We allow the test loop to take an optional prompt override
     tests = [
-        ("cat-carrier", "output_cat.png"),
+        ("wai-illustrious", "wai_magical.png", "1girl, magical girl, holding staff, dynamic pose, casting spell, glowing runes, frilled dress, ribbon, starry sky background, vivid colors, intense lighting"),
+        ("wai-illustrious", "wai_cyberpunk.png", "1girl, cyberpunk, neon jacket, futuristic city, night, rain, wet streets, reflection, neon lights, mechanical prowess, headphones, serious expression"),
+        ("wai-illustrious", "wai_fantasy.png", "1girl, elf, white dress, forest, nature, sunlight, dappled lighting, serene, sitting on tree branch, flowers, detailed background"),
     ]
 
-    for model_name, output_path in tests:
-        print(f"\n--- Testing model: {model_name} ---")
+    for model_name, output_path, *custom_prompt in tests:
+        test_prompt = custom_prompt[0] if custom_prompt else prompt
+        print(f"\n--- Testing model: {model_name} | Prompt: {test_prompt[:30]}... ---")
         try:
             image_bytes = Model().run_inference.remote(
-                prompt=prompt,
+                prompt=test_prompt,
                 model_name=model_name,
-                steps=25,
+                steps=28, # Slightly less than 30 to speed up batch
                 cfg=7.0,
                 scheduler="Euler a"
             )
