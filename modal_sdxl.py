@@ -3,6 +3,7 @@ import os
 import io
 import threading
 import gc
+import time
 
 # Define the image with necessary dependencies
 image = (
@@ -72,7 +73,8 @@ MODELS = {
     "scyrax-pastel": "scyraxPastelCore_v121.safetensors",
     "ani-detox": "aniDetox_sketchsmith.safetensors",
     "animij-v7": "animij_v7.safetensors",
-    "swijtspot-no1": "swijtspot_no1.safetensors"
+    "swijtspot-no1": "swijtspot_no1.safetensors",
+    "miaomiao-harem": "miaomiaoHarem_v19.safetensors"
 }
 DEFAULT_MODEL = "cat-carrier"
 
@@ -274,7 +276,7 @@ def main():
     # Test cases: (model_name, filename)
     tests = [
         ("cat-carrier", "output_cat.png"),
-        # ("hassaku-illustrious", "output_hassaku.png"), # Commented out for faster test
+        ("miaomiao-harem", "output_miaomiao.png"),
     ]
 
     for model_name, output_path in tests:
