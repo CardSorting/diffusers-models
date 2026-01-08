@@ -8,6 +8,7 @@ import uuid
 from collections import OrderedDict
 from typing import Optional, Literal
 from pydantic import BaseModel, Field, validator
+from models import InferenceParams
 
 # Constants
 LOCK_TIMEOUT = 1800 # 30 mins for migration lock
@@ -30,6 +31,7 @@ image = (
         "psutil"
     )
     .add_local_file("nova_utils.py", "/root/nova_utils.py")
+    .add_local_file("models.py", "/root/models.py")
 )
 
 def log_resource_usage(tag: str = ""):
@@ -150,24 +152,7 @@ UPSCALER_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.
 
 DEFAULT_MODEL = "cat-carrier"
 
-@app.cls(
-    gpu="A10G",
-    image=image,
-    volumes={"/vol": model_volume},
-    network_file_systems={"/nfs": model_nfs},
-    timeout=600,
-    scaledown_window=300, 
-    enable_memory_snapshot=True
-)
-class InferenceParams(BaseModel):
-    prompt: str = Field(..., min_length=1)
-    model: str = DEFAULT_MODEL
-    negative_prompt: str = ""
-    steps: int = Field(30, ge=1, le=100)
-    cfg: float = Field(7.0, ge=1.0, le=20.0)
-    scheduler: Literal["Euler a", "DPM++ 2M Karras"] = "Euler a"
-    width: Optional[int] = Field(None, ge=512, le=2048)
-    height: Optional[int] = Field(None, ge=512, le=2048)
+# InferenceParams moved to models.py
 
     @validator("width", "height")
     def must_be_multiple_of_8(cls, v):
@@ -463,7 +448,7 @@ class Model:
         self.engine._load_model_pipeline(DEFAULT_MODEL, defer_gpu_move=True)
         log_resource_usage("Container-Startup")
 
-    @modal.fastapi_endpoint(docs=True)
+    @modal.fastapi_endpoint(docs=True, response_model=None)
     def web_inference(self, params: InferenceParams):
         """Web endpoint for inference with strict Pydantic validation."""
         from fastapi import Response, HTTPException
