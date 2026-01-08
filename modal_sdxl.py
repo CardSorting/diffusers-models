@@ -14,12 +14,13 @@ LOCK_TIMEOUT = 1800 # 30 mins for migration lock
 image = (
     modal.Image.debian_slim()
     .apt_install("libgl1", "libglib2.0-0")
+    .pip_install("numpy", "Cython", "setuptools")
+    .pip_install("torch", "torchvision")
     .pip_install(
         "diffusers",
         "transformers",
         "accelerate",
         "safetensors",
-        "torch",
         "fastapi[standard]",
         "realesrgan", 
         "basicsr",
