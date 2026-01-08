@@ -72,7 +72,7 @@ model_volume = modal.Volume.from_name("sdxl-model-volume", create_if_missing=Tru
 model_nfs = modal.NetworkFileSystem.from_name("sdxl-model-vol", create_if_missing=True)
 
 @app.function(
-    image=modal.Image.debian_slim(),
+    image=image,
     network_file_systems={"/mnt/nfs": model_nfs},
     volumes={"/mnt/vol": model_volume},
     timeout=1800 
@@ -152,13 +152,7 @@ UPSCALER_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.
 
 DEFAULT_MODEL = "cat-carrier"
 
-# InferenceParams moved to models.py
-
-    @validator("width", "height")
-    def must_be_multiple_of_8(cls, v):
-        if v is not None and v % 8 != 0:
-            raise ValueError("Dimensions must be a multiple of 8")
-        return v
+# InferenceParams and its validators moved to models.py
 
 class SDXLEngine:
     def __init__(self):
@@ -231,7 +225,10 @@ class SDXLEngine:
                 print(f"Model NOT in Volume. Falling back to NFS: {nfs_path}")
                 if not os.path.exists(lock_path):
                     print(f"Triggering background migration for {filename}...")
-                    migrate_model_file.spawn(filename)
+                    try:
+                        migrate_model_file.spawn(filename)
+                    except Exception as e:
+                        print(f"[Migration] Warning: Could not spawn background migration: {e}")
                 load_path = nfs_path
                 source_type = "NFS"
             elif model_name == "upscaler":
@@ -448,11 +445,12 @@ class Model:
         self.engine._load_model_pipeline(DEFAULT_MODEL, defer_gpu_move=True)
         log_resource_usage("Container-Startup")
 
-    @modal.fastapi_endpoint(docs=True, response_model=None)
+    @modal.fastapi_endpoint(docs=True)
     def web_inference(self, params: InferenceParams):
         """Web endpoint for inference with strict Pydantic validation."""
         from fastapi import Response, HTTPException
         try:
+            print(f"[API] web_inference v1.1 | Model: {params.model}")
             image_bytes = self.engine.generate(
                 prompt=params.prompt, 
                 model_name=params.model, 
