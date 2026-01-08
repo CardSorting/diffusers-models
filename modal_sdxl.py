@@ -4,7 +4,10 @@ import io
 import threading
 import gc
 import time
+import uuid
 from collections import OrderedDict
+from typing import Optional, Literal
+from pydantic import BaseModel, Field, validator
 
 # Constants
 LOCK_TIMEOUT = 1800 # 30 mins for migration lock
@@ -156,17 +159,44 @@ DEFAULT_MODEL = "cat-carrier"
     scaledown_window=300, 
     enable_memory_snapshot=True
 )
-class Model:
-    @modal.enter()
-    def load_default_model(self):
-        """Pre-load the default model when the container starts."""
-        patch_libraries()
+class InferenceParams(BaseModel):
+    prompt: str = Field(..., min_length=1)
+    model: str = DEFAULT_MODEL
+    negative_prompt: str = ""
+    steps: int = Field(30, ge=1, le=100)
+    cfg: float = Field(7.0, ge=1.0, le=20.0)
+    scheduler: Literal["Euler a", "DPM++ 2M Karras"] = "Euler a"
+    width: Optional[int] = Field(None, ge=512, le=2048)
+    height: Optional[int] = Field(None, ge=512, le=2048)
+
+    @validator("width", "height")
+    def must_be_multiple_of_8(cls, v):
+        if v is not None and v % 8 != 0:
+            raise ValueError("Dimensions must be a multiple of 8")
+        return v
+
+class SDXLEngine:
+    def __init__(self):
         self.lock = threading.Lock()
         self.current_model = None
         self.pipe = None
         self.loaded_models = OrderedDict() # Cache for models in CPU RAM (LRU)
-        self._load_model_pipeline(DEFAULT_MODEL, defer_gpu_move=True)
-        log_resource_usage("Container-Startup")
+
+    def _verify_integrity(self, path: str, model_name: str) -> bool:
+        """Checks if the file exists and has a reasonable size."""
+        if not os.path.exists(path):
+            return False
+        try:
+            size = os.path.getsize(path)
+            # SDXL ~5GB, Upscaler ~17MB
+            min_size = 100 * 1024 * 1024 if model_name != "upscaler" else 10 * 1024 * 1024
+            if size < min_size:
+                print(f"[Integrity] File {path} too small: {size} bytes.")
+                return False
+            return True
+        except Exception as e:
+            print(f"[Integrity] Error checking {path}: {e}")
+            return False
 
     def _load_model_pipeline(self, model_name: str, defer_gpu_move: bool = False):
         """Internal helper to load a specific model pipeline."""
@@ -202,23 +232,17 @@ class Model:
                 pass
         
         # Check Volume first (Fast Path)
-        if os.path.exists(vol_path):
-            try:
-                size = os.path.getsize(vol_path)
-                # SDXL models are typically > 5GB, upscaler is ~17MB
-                min_size = 100 * 1024 * 1024 if model_name != "upscaler" else 10 * 1024 * 1024
-                if size < min_size: 
-                    print(f"[Warning] File {vol_path} is too small ({size} bytes). Deleting corrupt file.")
-                    os.remove(vol_path)
-                else:
-                    load_path = vol_path
-                    source_type = "VOLUME"
-            except Exception as e:
-                print(f"[Warning] Error checking volume file: {e}")
+        if self._verify_integrity(vol_path, model_name):
+            load_path = vol_path
+            source_type = "VOLUME"
+        else:
+            if os.path.exists(vol_path):
+                print(f"[Recovery] Deleting corrupt volume file: {vol_path}")
+                os.remove(vol_path)
 
-        # Fallback to NFS (Slow Path) or Download (First run)
+        # Fallback to NFS or Download
         if load_path is None:
-            if os.path.exists(nfs_path):
+            if self._verify_integrity(nfs_path, model_name):
                 print(f"Model NOT in Volume. Falling back to NFS: {nfs_path}")
                 if not os.path.exists(lock_path):
                     print(f"Triggering background migration for {filename}...")
@@ -234,7 +258,8 @@ class Model:
                      with open(vol_path, 'wb') as f:
                          for chunk in response.iter_content(chunk_size=8192):
                              f.write(chunk)
-                     model_volume.commit()
+                     # In Modal, we don't have direct access to model_volume here easily 
+                     # but /vol is the mounted volume, so it works.
                      print(f"Upscaler downloaded to {vol_path}")
                      load_path = vol_path
                      source_type = "DOWNLOAD"
@@ -243,24 +268,20 @@ class Model:
             else:
                 raise FileNotFoundError(f"Model {filename} not found in Volume OR NFS.")
 
-        # Return early if it's just the upscaler (we just needed it on disk)
         if model_name == "upscaler":
             return
 
         start_time = time.time()
 
-        # 1. Move current model to CPU cache
         if self.pipe is not None and self.current_model:
             print(f"Moving current model '{self.current_model}' to CPU cache...")
             self.pipe.to("cpu")
             self.loaded_models[self.current_model] = self.pipe
             self.pipe = None
             
-        # 2. Clean VRAM
         torch.cuda.empty_cache()
         gc.collect()
 
-        # 3. Check if target is in cache
         if model_name in self.loaded_models:
              print(f"Restoring model '{model_name}' from CPU cache...")
              self.pipe = self.loaded_models.pop(model_name)
@@ -270,14 +291,12 @@ class Model:
              log_resource_usage("Post-Cache-Restore")
              return
 
-        # 4. Enforce cache limit (keep 2 cached + 1 active)
         while len(self.loaded_models) > 2: 
             removed_name, removed_pipe = self.loaded_models.popitem(last=False)
             print(f"Evicting '{removed_name}' from CPU cache to free RAM...")
             del removed_pipe
             gc.collect()
 
-        # 5. Load from disk
         print(f"Loading model '{model_name}' from {source_type} ({load_path})...")
         try:
             load_start = time.time()
@@ -304,23 +323,21 @@ class Model:
             self.current_model = None
             raise e
 
-    @modal.fastapi_endpoint(docs=True)
-    def web_inference(self, prompt: str, model: str = DEFAULT_MODEL, negative_prompt: str = "", steps: int = 30, cfg: float = 7.0, scheduler: str = "Euler a", width: int = None, height: int = None):
-        """Web endpoint for inference."""
-        from fastapi import Response
-        image_bytes = self.run_inference(
-            prompt=prompt, model_name=model, negative_prompt=negative_prompt,
-            steps=steps, cfg=cfg, scheduler=scheduler, width=width, height=height
-        )
-        return Response(content=image_bytes, media_type="image/png")
-
-    @modal.method()
-    def run_inference(self, prompt: str, model_name: str = DEFAULT_MODEL, negative_prompt: str = "", steps: int = 30, cfg: float = 7.0, scheduler: str = "Euler a", width: int = None, height: int = None) -> bytes:
-        """Run inference on the specified model."""
-        from diffusers import EulerAncestralDiscreteScheduler, DPMSolverMultistepScheduler
+    def generate(self, prompt: str, model_name: str = DEFAULT_MODEL, negative_prompt: str = "", steps: int = 30, cfg: float = 7.0, scheduler: str = "Euler a", width: int = None, height: int = None) -> bytes:
+        """Run inference core logic with advanced telemetry and timeouts."""
+        from diffusers import EulerAncestralDiscreteScheduler, DPMSolverMultistepScheduler, StableDiffusionXLImg2ImgPipeline
+        from realesrgan import RealESRGANer
+        from basicsr.archs.rrdbnet_arch import RRDBNet
         import torch
         import nova_utils
         import time
+        import io
+        import numpy as np
+        from PIL import Image
+
+        request_id = str(uuid.uuid4())[:8]
+        start_time = time.time()
+        timings = {}
 
         target_width = width or 1024
         target_height = height or 1024
@@ -330,29 +347,36 @@ class Model:
         proc_negative_prompt = model_config.get("negative_prompt", negative_prompt)
         do_hires_fix = model_config.get("hires_fix", False)
         
-        print(f"Inference Start | Model: {model_name} | Hires: {do_hires_fix}")
+        print(f"[{request_id}] Inference Start | Model: {model_name} | Hires: {do_hires_fix}")
 
-        with self.lock:
-            # Handle model switching and GPU movement
+        # Acquisition with timeout
+        acquired = self.lock.acquire(timeout=60)
+        if not acquired:
+            raise RuntimeError(f"[{request_id}] Could not acquire inference lock after 60s")
+        
+        try:
+            # Model management
+            mgmt_start = time.time()
             if self.pipe is not None and self.pipe.device.type == "cpu":
                 self.pipe.to("cuda")
 
             if self.current_model != model_name or self.pipe is None:
                 self._load_model_pipeline(model_name)
             
-            # Scheduler configuration
             if scheduler == "Euler a":
                 self.pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(self.pipe.scheduler.config)
             elif scheduler == "DPM++ 2M Karras":
                 self.pipe.scheduler = DPMSolverMultistepScheduler.from_config(self.pipe.scheduler.config, use_karras_sigmas=True)
+            timings["model_mgmt"] = time.time() - mgmt_start
 
-            # Generate Base Image
             with torch.inference_mode():
+                # Base Generation
+                gen_start = time.time()
                 gen_width, gen_height = target_width, target_height
                 if do_hires_fix:
                     final_width = (int(target_width * 1.5) // 8) * 8
                     final_height = (int(target_height * 1.5) // 8) * 8
-                    print(f"Hires Resize: {gen_width}x{gen_height} -> {final_width}x{final_height}")
+                    print(f"[{request_id}] Hires Resize: {gen_width}x{gen_height} -> {final_width}x{final_height}")
 
                 base_image = self.pipe(
                     prompt=proc_prompt,
@@ -363,23 +387,17 @@ class Model:
                     height=gen_height,
                     output_type="pil"
                 ).images[0]
+                timings["base_inference"] = time.time() - gen_start
                 
                 final_image = base_image
 
-                # Hires Pass
                 if do_hires_fix:
                     try:
-                        from diffusers import StableDiffusionXLImg2ImgPipeline
-                        from realesrgan import RealESRGANer
-                        from basicsr.archs.rrdbnet_arch import RRDBNet
-                        import numpy as np
-                        from PIL import Image
-                        
+                        hires_start = time.time()
                         upscaler_path = f"/vol/{UPSCALER_MODEL}"
                         if not os.path.exists(upscaler_path):
                              self._load_model_pipeline("upscaler", defer_gpu_move=True)
 
-                        # Upscale with R-ESRGAN
                         rrdb_model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=6, num_grow_ch=32, scale=4)
                         upsampler = RealESRGANer(
                             scale=4, model_path=upscaler_path, model=rrdb_model, tile=0,
@@ -390,8 +408,9 @@ class Model:
                         upscaled_np, _ = upsampler.enhance(img_np, outscale=4)
                         upscaled_pil = Image.fromarray(upscaled_np)
                         resized_pil = upscaled_pil.resize((final_width, final_height), resample=Image.LANCZOS)
+                        timings["hires_upscale"] = time.time() - hires_start
                         
-                        # Refine with Img2Img
+                        refine_start = time.time()
                         use_half = torch.cuda.is_available()
                         refiner_pipe = StableDiffusionXLImg2ImgPipeline(**self.pipe.components)
                         if use_half: refiner_pipe.to("cuda")
@@ -411,14 +430,67 @@ class Model:
                         
                         del refiner_pipe
                         if use_half: torch.cuda.empty_cache()
-                        log_resource_usage("Post-Hires-Fix")
+                        timings["hires_refine"] = time.time() - refine_start
+                        log_resource_usage(f"Req:{request_id}-PostHires")
                     except Exception as e:
-                        print(f"Hires Fix Failed: {e}. Returning base image.")
+                        print(f"[{request_id}] Hires Fix Failed: {e}. Returning base image.")
 
-            # Output bytes
             byte_stream = io.BytesIO()
             final_image.save(byte_stream, format="PNG")
+            
+            total_duration = time.time() - start_time
+            print(f"[{request_id}] Inference Success | Total: {total_duration:.2f}s | {timings}")
             return byte_stream.getvalue()
+        finally:
+            self.lock.release()
+
+@app.cls(
+    gpu="A10G",
+    image=image,
+    volumes={"/vol": model_volume},
+    network_file_systems={"/nfs": model_nfs},
+    timeout=600,
+    scaledown_window=300, 
+    enable_memory_snapshot=True
+)
+class Model:
+    @modal.enter()
+    def setup_engine(self):
+        """Initialize the SDXL engine and pre-load default model."""
+        patch_libraries()
+        self.engine = SDXLEngine()
+        # Pre-load default model in CPU RAM for fast first request
+        self.engine._load_model_pipeline(DEFAULT_MODEL, defer_gpu_move=True)
+        log_resource_usage("Container-Startup")
+
+    @modal.fastapi_endpoint(docs=True)
+    def web_inference(self, params: InferenceParams):
+        """Web endpoint for inference with strict Pydantic validation."""
+        from fastapi import Response, HTTPException
+        try:
+            image_bytes = self.engine.generate(
+                prompt=params.prompt, 
+                model_name=params.model, 
+                negative_prompt=params.negative_prompt,
+                steps=params.steps, 
+                cfg=params.cfg, 
+                scheduler=params.scheduler, 
+                width=params.width, 
+                height=params.height
+            )
+            return Response(content=image_bytes, media_type="image/png")
+        except Exception as e:
+            print(f"[API Error] {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @modal.method()
+    def run_inference(self, prompt: str, model_name: str = DEFAULT_MODEL, negative_prompt: str = "", steps: int = 30, cfg: float = 7.0, scheduler: str = "Euler a", width: int = None, height: int = None) -> bytes:
+        """Run inference on the specified model (Modal Method)."""
+        # Internal methods can still be called with raw params, or we could wrap in InferenceParams here too
+        return self.engine.generate(
+            prompt=prompt, model_name=model_name, negative_prompt=negative_prompt,
+            steps=steps, cfg=cfg, scheduler=scheduler, width=width, height=height
+        )
 
 @app.local_entrypoint()
 def main():
