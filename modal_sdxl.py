@@ -16,10 +16,10 @@ LOCK_TIMEOUT = 1800 # 30 mins for migration lock
 # Define the image with necessary dependencies
 # psutil is added for resource telemetry
 image = (
-    modal.Image.debian_slim()
+    modal.Image.from_registry("nvidia/cuda:12.4.0-devel-ubuntu22.04", add_python="3.10")
     .env({"TORCH_CUDNN_V8_API_ENABLED": "1"})
-    .apt_install("libgl1", "libglib2.0-0")
-    .pip_install("numpy", "Cython", "setuptools")
+    .apt_install("libgl1", "libglib2.0-0", "git")
+    .pip_install("numpy", "Cython", "setuptools", "wheel")
     .pip_install("torch", "torchvision")
     .pip_install(
         "diffusers",
@@ -27,11 +27,9 @@ image = (
         "accelerate",
         "safetensors",
         "fastapi[standard]",
-        "realesrgan", 
-        "basicsr",
-        "psutil",
-        "flash-attn"
+        "psutil"
     )
+    .run_commands("pip install basicsr realesrgan --no-build-isolation")
     .add_local_file("nova_utils.py", "/root/nova_utils.py")
     .add_local_file("models.py", "/root/models.py")
 )
@@ -137,8 +135,6 @@ def migrate_model_file(filename: str):
 
 # Model configuration
 MODELS = {
-    "cat-carrier": "catCarrier_v90.safetensors",
-    "hassaku-illustrious": "hassakuXLIllustrious_v33.safetensors",
     "nova-furry-xl": "novaFurryXL_ilV140.safetensors",
     "perfect-illustrious": "perfectrsbmixIllustrious_definitivelambda.safetensors",
     "gray-color": "graycolor_v17.safetensors",
@@ -152,7 +148,7 @@ MODELS = {
 UPSCALER_MODEL = "RealESRGAN_x4plus_anime_6B.pth"
 UPSCALER_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth"
 
-DEFAULT_MODEL = "cat-carrier"
+DEFAULT_MODEL = "wai-illustrious"
 
 # InferenceParams and its validators moved to models.py
 
@@ -298,11 +294,13 @@ class SDXLEngine:
             self.pipe = StableDiffusionXLPipeline.from_single_file(
                 load_path,
                 torch_dtype=dtype,
-                use_safetensors=True,
-                attn_implementation="flash_attention_2"
+                use_safetensors=True
+                # attn_implementation="flash_attention_2" <- Removed to use native SDPA
             )
             if not defer_gpu_move:
                 self.pipe.to("cuda")
+                self.pipe.unet.to(dtype=torch.float16)
+                self.pipe.vae.to(dtype=torch.float16)
 
             # H100 Optimizations
             try:
@@ -311,27 +309,21 @@ class SDXLEngine:
                 self.pipe.unet.to(memory_format=torch.channels_last)
                 self.pipe.vae.to(memory_format=torch.channels_last)
                 
-                # FP8 Casting
-                if hasattr(torch, "float8_e4m3fn"):
-                    print("[Optimization] Casting UNet to FP8 (e4m3fn)...")
-                    self.pipe.unet.to(dtype=torch.float8_e4m3fn)
                 
-                # Fuse QKV
-                print("[Optimization] Fusing QKV projections...")
-                self.pipe.fuse_qkv_projections()
+
 
                 # Compile UNet & VAE for speedup
                 print("[Optimization] Compiling models with torch.compile...")
-                self.pipe.unet = torch.compile(self.pipe.unet, mode="reduce-overhead", fullgraph=True)
-                self.pipe.vae = torch.compile(self.pipe.vae, mode="reduce-overhead", fullgraph=True)
+                # self.pipe.unet = torch.compile(self.pipe.unet, mode="reduce-overhead", fullgraph=True)
+                # self.pipe.vae = torch.compile(self.pipe.vae, mode="reduce-overhead", fullgraph=True)
                 
                 # specific throughput settings
                 self.pipe.disable_vae_slicing()
                 self.pipe.disable_vae_tiling()
                 
                 # Compile Text Encoders
-                self.pipe.text_encoder = torch.compile(self.pipe.text_encoder, mode="reduce-overhead", fullgraph=True)
-                self.pipe.text_encoder_2 = torch.compile(self.pipe.text_encoder_2, mode="reduce-overhead", fullgraph=True)
+                # self.pipe.text_encoder = torch.compile(self.pipe.text_encoder, mode="reduce-overhead", fullgraph=True)
+                # self.pipe.text_encoder_2 = torch.compile(self.pipe.text_encoder_2, mode="reduce-overhead", fullgraph=True)
             except Exception as e:
                  print(f"[Optimization] Warning: Optimization failed: {e}")
 

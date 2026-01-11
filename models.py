@@ -1,13 +1,11 @@
 from pydantic import BaseModel, Field, validator
 from typing import Optional, Literal
 
-DEFAULT_MODEL = "cat-carrier"
+DEFAULT_MODEL = "wai-illustrious"
 
 class InferenceParams(BaseModel):
     prompt: str = Field(..., min_length=1)
     model: Literal[
-        "cat-carrier", 
-        "hassaku-illustrious", 
         "nova-furry-xl", 
         "perfect-illustrious", 
         "gray-color", 
