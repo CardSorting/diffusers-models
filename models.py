@@ -5,7 +5,18 @@ DEFAULT_MODEL = "cat-carrier"
 
 class InferenceParams(BaseModel):
     prompt: str = Field(..., min_length=1)
-    model: str = DEFAULT_MODEL
+    model: Literal[
+        "cat-carrier", 
+        "hassaku-illustrious", 
+        "nova-furry-xl", 
+        "perfect-illustrious", 
+        "gray-color", 
+        "scyrax-pastel", 
+        "ani-detox", 
+        "animij-v7", 
+        "swijtspot-no1", 
+        "wai-illustrious"
+    ] = DEFAULT_MODEL
     negative_prompt: str = ""
     steps: int = Field(30, ge=1, le=100)
     cfg: float = Field(7.0, ge=1.0, le=20.0)

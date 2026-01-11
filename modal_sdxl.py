@@ -17,6 +17,7 @@ LOCK_TIMEOUT = 1800 # 30 mins for migration lock
 # psutil is added for resource telemetry
 image = (
     modal.Image.debian_slim()
+    .env({"TORCH_CUDNN_V8_API_ENABLED": "1"})
     .apt_install("libgl1", "libglib2.0-0")
     .pip_install("numpy", "Cython", "setuptools")
     .pip_install("torch", "torchvision")
@@ -28,7 +29,8 @@ image = (
         "fastapi[standard]",
         "realesrgan", 
         "basicsr",
-        "psutil"
+        "psutil",
+        "flash-attn"
     )
     .add_local_file("nova_utils.py", "/root/nova_utils.py")
     .add_local_file("models.py", "/root/models.py")
@@ -156,7 +158,7 @@ DEFAULT_MODEL = "cat-carrier"
 
 class SDXLEngine:
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.Semaphore(6)
         self.current_model = None
         self.pipe = None
         self.loaded_models = OrderedDict() # Cache for models in CPU RAM (LRU)
@@ -210,6 +212,12 @@ class SDXLEngine:
             except Exception:
                 pass
         
+        # Ensure we have the latest view of the Volume
+        try:
+            model_volume.reload()
+        except Exception as e:
+            print(f"[Volume] Warning: Could not reload model_volume: {e}")
+        
         # Check Volume first (Fast Path)
         if self._verify_integrity(vol_path, model_name):
             load_path = vol_path
@@ -223,12 +231,16 @@ class SDXLEngine:
         if load_path is None:
             if self._verify_integrity(nfs_path, model_name):
                 print(f"Model NOT in Volume. Falling back to NFS: {nfs_path}")
+                # Diagnostics: List /vol to see what's actually there
+                try:
+                    vol_contents = os.listdir("/vol")
+                    print(f"[/vol contents] {vol_contents}")
+                except Exception as e:
+                    print(f"[/vol diagnostic error] {e}")
                 if not os.path.exists(lock_path):
-                    print(f"Triggering background migration for {filename}...")
-                    try:
-                        migrate_model_file.spawn(filename)
-                    except Exception as e:
-                        print(f"[Migration] Warning: Could not spawn background migration: {e}")
+                    # We defer migration spawn to the generate() call where the app is fully hydrated
+                    # to avoid AssertionError in modal/image.py
+                    pass
                 load_path = nfs_path
                 source_type = "NFS"
             elif model_name == "upscaler":
@@ -251,7 +263,7 @@ class SDXLEngine:
                 raise FileNotFoundError(f"Model {filename} not found in Volume OR NFS.")
 
         if model_name == "upscaler":
-            return
+            return source_type
 
         start_time = time.time()
 
@@ -271,7 +283,7 @@ class SDXLEngine:
              self.current_model = model_name
              print(f"Model '{model_name}' restored from cache in {time.time() - start_time:.2f}s.")
              log_resource_usage("Post-Cache-Restore")
-             return
+             return "CACHE"
 
         while len(self.loaded_models) > 2: 
             removed_name, removed_pipe = self.loaded_models.popitem(last=False)
@@ -286,14 +298,48 @@ class SDXLEngine:
             self.pipe = StableDiffusionXLPipeline.from_single_file(
                 load_path,
                 torch_dtype=dtype,
-                use_safetensors=True
+                use_safetensors=True,
+                attn_implementation="flash_attention_2"
             )
             if not defer_gpu_move:
                 self.pipe.to("cuda")
+
+            # H100 Optimizations
+            try:
+                import torch
+                print("[Optimization] Applying H100 optimizations...")
+                self.pipe.unet.to(memory_format=torch.channels_last)
+                self.pipe.vae.to(memory_format=torch.channels_last)
+                
+                # FP8 Casting
+                if hasattr(torch, "float8_e4m3fn"):
+                    print("[Optimization] Casting UNet to FP8 (e4m3fn)...")
+                    self.pipe.unet.to(dtype=torch.float8_e4m3fn)
+                
+                # Fuse QKV
+                print("[Optimization] Fusing QKV projections...")
+                self.pipe.fuse_qkv_projections()
+
+                # Compile UNet & VAE for speedup
+                print("[Optimization] Compiling models with torch.compile...")
+                self.pipe.unet = torch.compile(self.pipe.unet, mode="reduce-overhead", fullgraph=True)
+                self.pipe.vae = torch.compile(self.pipe.vae, mode="reduce-overhead", fullgraph=True)
+                
+                # specific throughput settings
+                self.pipe.disable_vae_slicing()
+                self.pipe.disable_vae_tiling()
+                
+                # Compile Text Encoders
+                self.pipe.text_encoder = torch.compile(self.pipe.text_encoder, mode="reduce-overhead", fullgraph=True)
+                self.pipe.text_encoder_2 = torch.compile(self.pipe.text_encoder_2, mode="reduce-overhead", fullgraph=True)
+            except Exception as e:
+                 print(f"[Optimization] Warning: Optimization failed: {e}")
+
             self.current_model = model_name
             device_status = "CPU (Deferred)" if defer_gpu_move else "GPU"
             print(f"Model '{model_name}' loaded successfully in {time.time() - load_start:.2f}s. Device: {device_status}")
             log_resource_usage("Post-Model-Load")
+            return source_type
         except Exception as e:
             print(f"Critical error loading model '{model_name}': {e}")
             if source_type == "VOLUME":
@@ -343,7 +389,26 @@ class SDXLEngine:
                 self.pipe.to("cuda")
 
             if self.current_model != model_name or self.pipe is None:
-                self._load_model_pipeline(model_name)
+                source_type = self._load_model_pipeline(model_name)
+                # Trigger migration if we loaded from NFS (only in generate(), not during setup_engine)
+                if source_type == "NFS":
+                    filename = MODELS.get(model_name)
+                    if filename:
+                        lock_path = f"/nfs/{filename}.lock"
+                        if not os.path.exists(lock_path):
+                            print(f"[{request_id}] Triggering background migration for {filename}...")
+                            try:
+                                # Access function directly - this is safe in generate() context
+                                migrate_model_file.spawn(filename)
+                            except AssertionError as e:
+                                # Handle case where app context isn't fully hydrated yet
+                                print(f"[Migration] Skipping migration spawn (app not fully hydrated): {e}")
+                            except Exception as e:
+                                import traceback
+                                error_detail = str(e)
+                                traceback_str = traceback.format_exc()
+                                print(f"[Migration] Warning: Could not spawn background migration: {error_detail}")
+                                print(f"[Migration] Traceback: {traceback_str}")
             
             if scheduler == "Euler a":
                 self.pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(self.pipe.scheduler.config)
@@ -427,7 +492,7 @@ class SDXLEngine:
             self.lock.release()
 
 @app.cls(
-    gpu="A10G",
+    gpu="H100",
     image=image,
     volumes={"/vol": model_volume},
     network_file_systems={"/nfs": model_nfs},
@@ -439,18 +504,69 @@ class Model:
     @modal.enter()
     def setup_engine(self):
         """Initialize the SDXL engine and pre-load default model."""
+        import torch
+        torch.set_float32_matmul_precision("high")
+        
         patch_libraries()
         self.engine = SDXLEngine()
         # Pre-load default model in CPU RAM for fast first request
         self.engine._load_model_pipeline(DEFAULT_MODEL, defer_gpu_move=True)
+        
+        # Warmup to trigger compilation
+        print("[Warmup] Starting warmup inference to trigger compilation...")
+        try:
+             # run 1 step inference to compilation
+             self.engine.generate(prompt="warmup", steps=1, width=1024, height=1024)
+             print("[Warmup] Completed successfully.")
+        except Exception as e:
+             print(f"[Warmup] Warning: Warmup failed: {e}")
+
         log_resource_usage("Container-Startup")
 
-    @modal.fastapi_endpoint(docs=True)
-    def web_inference(self, params: InferenceParams):
+    @modal.fastapi_endpoint(method="GET")
+    def status(self):
+        """Friendly status page for browser access."""
+        from fastapi.responses import HTMLResponse
+        return HTMLResponse(content=f"""
+            <html>
+                <head><title>SDXL Multi-Model Inference</title></head>
+                <body style="font-family: sans-serif; padding: 2em; line-height: 1.5;">
+                    <h1>SDXL Multi-Model Inference Service</h1>
+                    <p>Status: <strong>Online</strong></p>
+                    <p>Interactive docs: <a href="/docs">/docs</a></p>
+                    <hr>
+                    <p><small>Modal Environment: <code>{os.environ.get('MODAL_ENVIRONMENT', 'production')}</code></small></p>
+                </body>
+            </html>
+        """)
+
+    @modal.fastapi_endpoint(method="GET", docs=True)
+    def web_inference(
+        self,
+        prompt: str,
+        model: str = DEFAULT_MODEL,
+        negative_prompt: str = "",
+        steps: int = 30,
+        cfg: float = 7.0,
+        scheduler: str = "Euler a",
+        width: Optional[int] = None,
+        height: Optional[int] = None
+    ):
         """Web endpoint for inference with strict Pydantic validation."""
         from fastapi import Response, HTTPException
         try:
-            print(f"[API] web_inference v1.1 | Model: {params.model}")
+            # Validate parameters using Pydantic model
+            params = InferenceParams(
+                prompt=prompt,
+                model=model,
+                negative_prompt=negative_prompt,
+                steps=steps,
+                cfg=cfg,
+                scheduler=scheduler,
+                width=width,
+                height=height
+            )
+            print(f"[API] web_inference v1.2 | Model: {params.model}")
             image_bytes = self.engine.generate(
                 prompt=params.prompt, 
                 model_name=params.model, 
@@ -463,8 +579,12 @@ class Model:
             )
             return Response(content=image_bytes, media_type="image/png")
         except Exception as e:
-            print(f"[API Error] {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+            import traceback
+            error_detail = str(e)
+            traceback_str = traceback.format_exc()
+            print(f"[API Error] {error_detail}")
+            print(f"[API Error Traceback] {traceback_str}")
+            raise HTTPException(status_code=500, detail=error_detail)
 
     @modal.method()
     def run_inference(self, prompt: str, model_name: str = DEFAULT_MODEL, negative_prompt: str = "", steps: int = 30, cfg: float = 7.0, scheduler: str = "Euler a", width: int = None, height: int = None) -> bytes:
