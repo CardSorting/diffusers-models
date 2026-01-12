@@ -1,5 +1,6 @@
 import modal
 import os
+import sys
 import io
 import threading
 import gc
@@ -17,7 +18,7 @@ LOCK_TIMEOUT = 1800 # 30 mins for migration lock
 # psutil is added for resource telemetry
 image = (
     modal.Image.from_registry("nvidia/cuda:12.4.0-devel-ubuntu22.04", add_python="3.10")
-    .env({"TORCH_CUDNN_V8_API_ENABLED": "1"})
+    .env({"TORCH_CUDNN_V8_API_ENABLED": "1", "PYTORCH_CUDA_ALLOC_CONF": "garbage_collection_threshold:0.8,max_split_size_mb:128"})
     .apt_install("libgl1", "libglib2.0-0", "git")
     .pip_install("numpy", "Cython", "setuptools", "wheel", "packaging", "ninja")
     .pip_install("torch==2.4.0", "torchvision==0.19.0", index_url="https://download.pytorch.org/whl/cu124")
@@ -275,7 +276,7 @@ class SDXLEngine:
             if not defer_gpu_move:
                 self.pipe.to("cuda")
                 self.pipe.unet.to(dtype=torch.float16)
-                self.pipe.vae.to(dtype=torch.float16)
+                self.pipe.vae.to(dtype=torch.float32) # Stability: Use fp32 for VAE to prevent NaNs
 
             # A10G Optimizations
             try:
@@ -385,6 +386,12 @@ class SDXLEngine:
             total_duration = time.time() - start_time
             print(f"[{request_id}] Inference Success | Total: {total_duration:.2f}s | {timings}")
             return byte_stream.getvalue()
+        except torch.cuda.OutOfMemoryError:
+            print(f"[{request_id}] OOM Detected! Exiting container to force restart.")
+            sys.exit(1)
+        except Exception as e:
+             # Re-raise other exceptions normally
+             raise e
         finally:
             # Defensive: Clear cache after generation
             gc.collect()

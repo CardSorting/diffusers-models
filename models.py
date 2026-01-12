@@ -27,3 +27,15 @@ class InferenceParams(BaseModel):
         if v is not None and v % 8 != 0:
             raise ValueError("Dimensions must be a multiple of 8")
         return v
+
+    @validator("height")
+    def validate_total_pixels(cls, v, values):
+        w = values.get("width")
+        if v is not None and w is not None:
+             total_pixels = v * w
+             # 1.5 Megapixels (approx 1024x1400 or 1216x1216)
+             # A10G 24GB is tight for SDXL at higher res without heavy quantization
+             max_pixels = 1_572_864 # 1.5 * 1024 * 1024
+             if total_pixels > max_pixels:
+                 raise ValueError(f"Resolution too high ({w}x{v}). Max allowed is ~1.5MP to prevent OOM.")
+        return v
