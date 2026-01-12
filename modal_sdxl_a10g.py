@@ -19,8 +19,8 @@ image = (
     modal.Image.from_registry("nvidia/cuda:12.4.0-devel-ubuntu22.04", add_python="3.10")
     .env({"TORCH_CUDNN_V8_API_ENABLED": "1"})
     .apt_install("libgl1", "libglib2.0-0", "git")
-    .pip_install("numpy", "Cython", "setuptools", "wheel")
-    .pip_install("torch", "torchvision")
+    .pip_install("numpy", "Cython", "setuptools", "wheel", "packaging", "ninja")
+    .pip_install("torch==2.4.0", "torchvision==0.19.0", index_url="https://download.pytorch.org/whl/cu124")
     .pip_install(
         "diffusers",
         "transformers",
@@ -29,7 +29,7 @@ image = (
         "fastapi[standard]",
         "psutil"
     )
-    .run_commands("pip install basicsr realesrgan --no-build-isolation")
+    .run_commands("pip uninstall -y flash-attn", gpu="any")
     .add_local_file("nova_utils.py", "/root/nova_utils.py")
     .add_local_file("models.py", "/root/models.py")
 )
@@ -53,19 +53,9 @@ def log_resource_usage(tag: str = ""):
     except Exception as e:
         print(f"[Telemetry] Error logging resources: {e}")
 
-def patch_libraries():
-    """Unifies all library monkey-patches (e.g., basicsr/torchvision fix)."""
-    import sys
-    import torchvision.transforms.functional as F
-    import torchvision.transforms
-    
-    # basicsr incompatibility with torchvision 0.17+
-    sys.modules["torchvision.transforms.functional_tensor"] = F
-    if not hasattr(torchvision.transforms, "functional_tensor"):
-        torchvision.transforms.functional_tensor = F
-    print("[Init] Library patches applied.")
 
-app = modal.App("sdxl-multi-model")
+
+app = modal.App("sdxl-multi-model-a10g")
 
 # Hybrid Storage: Volume (Primary/Fast) + NFS (Backup/Slow)
 model_volume = modal.Volume.from_name("sdxl-model-volume", create_if_missing=True)
@@ -145,8 +135,7 @@ MODELS = {
     "wai-illustrious": "waiIllustriousSDXL_v160.safetensors"
 }
 
-UPSCALER_MODEL = "RealESRGAN_x4plus_anime_6B.pth"
-UPSCALER_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth"
+
 
 DEFAULT_MODEL = "wai-illustrious"
 
@@ -154,7 +143,9 @@ DEFAULT_MODEL = "wai-illustrious"
 
 class SDXLEngine:
     def __init__(self):
-        self.lock = threading.Semaphore(6)
+        # A10G has less VRAM (24GB) compared to H100 (80GB). 
+        # Reducing semaphore to 1 to prevent OOM during concurrent heavy workloads or HiRes fix.
+        self.lock = threading.Semaphore(1) 
         self.current_model = None
         self.pipe = None
         self.loaded_models = OrderedDict() # Cache for models in CPU RAM (LRU)
@@ -165,8 +156,8 @@ class SDXLEngine:
             return False
         try:
             size = os.path.getsize(path)
-            # SDXL ~5GB, Upscaler ~17MB
-            min_size = 100 * 1024 * 1024 if model_name != "upscaler" else 10 * 1024 * 1024
+            # SDXL ~5GB
+            min_size = 100 * 1024 * 1024
             if size < min_size:
                 print(f"[Integrity] File {path} too small: {size} bytes.")
                 return False
@@ -180,11 +171,16 @@ class SDXLEngine:
         from diffusers import StableDiffusionXLPipeline
         import torch
         import time
+        import gc
 
-        if model_name not in MODELS and model_name != "upscaler":
+        # Aggressive cleanup before loading
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        if model_name not in MODELS:
             raise ValueError(f"Model '{model_name}' not found. Available models: {list(MODELS.keys())}")
 
-        filename = MODELS.get(model_name) or UPSCALER_MODEL
+        filename = MODELS.get(model_name)
         vol_path = f"/vol/{filename}"
         nfs_path = f"/nfs/{filename}"
         
@@ -239,27 +235,7 @@ class SDXLEngine:
                     pass
                 load_path = nfs_path
                 source_type = "NFS"
-            elif model_name == "upscaler":
-                 print(f"Upscaler model not found. Downloading...")
-                 import requests
-                 try:
-                     response = requests.get(UPSCALER_URL, stream=True)
-                     response.raise_for_status()
-                     with open(vol_path, 'wb') as f:
-                         for chunk in response.iter_content(chunk_size=8192):
-                             f.write(chunk)
-                     # In Modal, we don't have direct access to model_volume here easily 
-                     # but /vol is the mounted volume, so it works.
-                     print(f"Upscaler downloaded to {vol_path}")
-                     load_path = vol_path
-                     source_type = "DOWNLOAD"
-                 except Exception as e:
-                     raise RuntimeError(f"Failed to download upscaler: {e}")
-            else:
-                raise FileNotFoundError(f"Model {filename} not found in Volume OR NFS.")
 
-        if model_name == "upscaler":
-            return source_type
 
         start_time = time.time()
 
@@ -281,7 +257,7 @@ class SDXLEngine:
              log_resource_usage("Post-Cache-Restore")
              return "CACHE"
 
-        while len(self.loaded_models) > 2: 
+        while len(self.loaded_models) > 1: 
             removed_name, removed_pipe = self.loaded_models.popitem(last=False)
             print(f"Evicting '{removed_name}' from CPU cache to free RAM...")
             del removed_pipe
@@ -295,35 +271,32 @@ class SDXLEngine:
                 load_path,
                 torch_dtype=dtype,
                 use_safetensors=True
-                # attn_implementation="flash_attention_2" <- Removed to use native SDPA
             )
             if not defer_gpu_move:
                 self.pipe.to("cuda")
                 self.pipe.unet.to(dtype=torch.float16)
                 self.pipe.vae.to(dtype=torch.float16)
 
-            # H100 Optimizations
+            # A10G Optimizations
             try:
                 import torch
-                print("[Optimization] Applying H100 optimizations...")
+                print("[Optimization] Applying A10G optimizations (Eager Mode for Stability)...")
+                # Channels Last allows for better memory layout on Tensor Cores
                 self.pipe.unet.to(memory_format=torch.channels_last)
                 self.pipe.vae.to(memory_format=torch.channels_last)
                 
-                
-
-
-                # Compile UNet & VAE for speedup
-                print("[Optimization] Compiling models with torch.compile...")
-                # self.pipe.unet = torch.compile(self.pipe.unet, mode="reduce-overhead", fullgraph=True)
-                # self.pipe.vae = torch.compile(self.pipe.vae, mode="reduce-overhead", fullgraph=True)
+                # DISABLED compilation for maximum stability on A10G
+                # print("[Optimization] Compiling UNet with torch.compile...")
+                # try:
+                #     self.pipe.unet = torch.compile(self.pipe.unet, mode="max-autotune", fullgraph=False)
+                # except Exception as compile_error:
+                #     print(f"[Optimization] UNet compilation failed, falling back to eager: {compile_error}")
                 
                 # specific throughput settings
-                self.pipe.disable_vae_slicing()
-                self.pipe.disable_vae_tiling()
+                # ENABLE slicing and tiling for A10G memory safety
+                self.pipe.enable_vae_slicing()
+                self.pipe.enable_vae_tiling()
                 
-                # Compile Text Encoders
-                # self.pipe.text_encoder = torch.compile(self.pipe.text_encoder, mode="reduce-overhead", fullgraph=True)
-                # self.pipe.text_encoder_2 = torch.compile(self.pipe.text_encoder_2, mode="reduce-overhead", fullgraph=True)
             except Exception as e:
                  print(f"[Optimization] Warning: Optimization failed: {e}")
 
@@ -345,29 +318,7 @@ class SDXLEngine:
 
     def generate(self, prompt: str, model_name: str = DEFAULT_MODEL, negative_prompt: str = "", steps: int = 30, cfg: float = 7.0, scheduler: str = "Euler a", width: int = None, height: int = None) -> bytes:
         """Run inference core logic with advanced telemetry and timeouts."""
-        from diffusers import EulerAncestralDiscreteScheduler, DPMSolverMultistepScheduler, StableDiffusionXLImg2ImgPipeline
-        from realesrgan import RealESRGANer
-        from basicsr.archs.rrdbnet_arch import RRDBNet
-        import torch
-        import nova_utils
-        import time
-        import io
-        import numpy as np
-        from PIL import Image
-
-        request_id = str(uuid.uuid4())[:8]
-        start_time = time.time()
-        timings = {}
-
-        target_width = width or 1024
-        target_height = height or 1024
-
-        model_config = nova_utils.get_model_config(model_name, prompt, negative_prompt)
-        proc_prompt = model_config.get("prompt", prompt)
-        proc_negative_prompt = model_config.get("negative_prompt", negative_prompt)
-        do_hires_fix = model_config.get("hires_fix", False)
-        
-        print(f"[{request_id}] Inference Start | Model: {model_name} | Hires: {do_hires_fix}")
+        print(f"[{request_id}] Inference Start | Model: {model_name}")
 
         # Acquisition with timeout
         acquired = self.lock.acquire(timeout=60)
@@ -375,6 +326,9 @@ class SDXLEngine:
             raise RuntimeError(f"[{request_id}] Could not acquire inference lock after 60s")
         
         try:
+            # Defensive: Clear cache before starting anything
+            gc.collect()
+            torch.cuda.empty_cache()
             # Model management
             mgmt_start = time.time()
             if self.pipe is not None and self.pipe.device.type == "cpu":
@@ -411,68 +365,19 @@ class SDXLEngine:
             with torch.inference_mode():
                 # Base Generation
                 gen_start = time.time()
-                gen_width, gen_height = target_width, target_height
-                if do_hires_fix:
-                    final_width = (int(target_width * 1.5) // 8) * 8
-                    final_height = (int(target_height * 1.5) // 8) * 8
-                    print(f"[{request_id}] Hires Resize: {gen_width}x{gen_height} -> {final_width}x{final_height}")
-
+                
                 base_image = self.pipe(
                     prompt=proc_prompt,
                     negative_prompt=proc_negative_prompt,
                     num_inference_steps=steps,
                     guidance_scale=cfg,
-                    width=gen_width,
-                    height=gen_height,
+                    width=target_width,
+                    height=target_height,
                     output_type="pil"
                 ).images[0]
                 timings["base_inference"] = time.time() - gen_start
                 
                 final_image = base_image
-
-                if do_hires_fix:
-                    try:
-                        hires_start = time.time()
-                        upscaler_path = f"/vol/{UPSCALER_MODEL}"
-                        if not os.path.exists(upscaler_path):
-                             self._load_model_pipeline("upscaler", defer_gpu_move=True)
-
-                        rrdb_model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=6, num_grow_ch=32, scale=4)
-                        upsampler = RealESRGANer(
-                            scale=4, model_path=upscaler_path, model=rrdb_model, tile=0,
-                            half=True if torch.cuda.is_available() else False, device=self.pipe.device
-                        )
-                        
-                        img_np = np.array(base_image)
-                        upscaled_np, _ = upsampler.enhance(img_np, outscale=4)
-                        upscaled_pil = Image.fromarray(upscaled_np)
-                        resized_pil = upscaled_pil.resize((final_width, final_height), resample=Image.LANCZOS)
-                        timings["hires_upscale"] = time.time() - hires_start
-                        
-                        refine_start = time.time()
-                        use_half = torch.cuda.is_available()
-                        refiner_pipe = StableDiffusionXLImg2ImgPipeline(**self.pipe.components)
-                        if use_half: refiner_pipe.to("cuda")
-                        
-                        final_image = refiner_pipe(
-                            prompt=proc_prompt,
-                            negative_prompt=proc_negative_prompt,
-                            image=resized_pil,
-                            num_inference_steps=20,
-                            strength=0.4,
-                            guidance_scale=cfg,
-                            target_size=(1024, 1024), 
-                            original_size=(final_width, final_height), 
-                            aesthetic_score=6.0,
-                            negative_aesthetic_score=2.5,
-                        ).images[0]
-                        
-                        del refiner_pipe
-                        if use_half: torch.cuda.empty_cache()
-                        timings["hires_refine"] = time.time() - refine_start
-                        log_resource_usage(f"Req:{request_id}-PostHires")
-                    except Exception as e:
-                        print(f"[{request_id}] Hires Fix Failed: {e}. Returning base image.")
 
             byte_stream = io.BytesIO()
             final_image.save(byte_stream, format="PNG")
@@ -481,10 +386,13 @@ class SDXLEngine:
             print(f"[{request_id}] Inference Success | Total: {total_duration:.2f}s | {timings}")
             return byte_stream.getvalue()
         finally:
+            # Defensive: Clear cache after generation
+            gc.collect()
+            torch.cuda.empty_cache()
             self.lock.release()
 
 @app.cls(
-    gpu="H100",
+    gpu="A10G",
     image=image,
     volumes={"/vol": model_volume},
     network_file_systems={"/nfs": model_nfs},
@@ -498,16 +406,19 @@ class Model:
         """Initialize the SDXL engine and pre-load default model."""
         import torch
         torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
         
-        patch_libraries()
+
         self.engine = SDXLEngine()
         # Pre-load default model in CPU RAM for fast first request
         self.engine._load_model_pipeline(DEFAULT_MODEL, defer_gpu_move=True)
         
-        # Warmup to trigger compilation
-        print("[Warmup] Starting warmup inference to trigger compilation...")
+        # Warmup to trigger caching (compilation disabled but good for autoloading)
+        print("[Warmup] Starting warmup inference...")
         try:
-             # run 1 step inference to compilation
+             # run 1 step inference
              self.engine.generate(prompt="warmup", steps=1, width=1024, height=1024)
              print("[Warmup] Completed successfully.")
         except Exception as e:
@@ -521,9 +432,9 @@ class Model:
         from fastapi.responses import HTMLResponse
         return HTMLResponse(content=f"""
             <html>
-                <head><title>SDXL Multi-Model Inference</title></head>
+                <head><title>SDXL Multi-Model Inference (A10G)</title></head>
                 <body style="font-family: sans-serif; padding: 2em; line-height: 1.5;">
-                    <h1>SDXL Multi-Model Inference Service</h1>
+                    <h1>SDXL Multi-Model Inference Service (A10G)</h1>
                     <p>Status: <strong>Online</strong></p>
                     <p>Interactive docs: <a href="/docs">/docs</a></p>
                     <hr>
@@ -595,8 +506,8 @@ def main():
     print(f"Testing {model_name}...")
     try:
         image_bytes = Model().run_inference.remote(prompt=prompt, model_name=model_name)
-        with open("test_output.png", "wb") as f:
+        with open("test_output_a10g.png", "wb") as f:
             f.write(image_bytes)
-        print("Success! Saved to test_output.png")
+        print("Success! Saved to test_output_a10g.png")
     except Exception as e:
         print(f"Test failed: {e}")
