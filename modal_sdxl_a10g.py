@@ -8,7 +8,7 @@ import uuid
 from collections import OrderedDict
 from typing import Optional, Literal
 from pydantic import BaseModel, Field, validator
-from models import InferenceParams
+from models import InferenceParams, JobInput, JobStatusData, JobSubmitResponse
 
 # Constants
 LOCK_TIMEOUT = 1800 # 30 mins for migration lock
@@ -54,12 +54,24 @@ def log_resource_usage(tag: str = ""):
         print(f"[Telemetry] Error logging resources: {e}")
 
 
+def patch_libraries():
+    """Unifies all library monkey-patches (e.g., basicsr/torchvision fix)."""
+    import sys
+    import torchvision.transforms.functional as F
+    import torchvision.transforms
+    
+    # basicsr incompatibility with torchvision 0.17+
+    sys.modules["torchvision.transforms.functional_tensor"] = F
+    if not hasattr(torchvision.transforms, "functional_tensor"):
+        torchvision.transforms.functional_tensor = F
+    print("[Init] Library patches applied.")
 
 app = modal.App("sdxl-multi-model-a10g")
 
 # Hybrid Storage: Volume (Primary/Fast) + NFS (Backup/Slow)
 model_volume = modal.Volume.from_name("sdxl-model-volume", create_if_missing=True)
 model_nfs = modal.NetworkFileSystem.from_name("sdxl-model-vol", create_if_missing=True)
+jobs = modal.Dict.from_name("sdxl-jobs", create_if_missing=True)
 
 @app.function(
     image=image,
@@ -410,7 +422,8 @@ class Model:
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = True
         
-
+        patch_libraries()
+        os.makedirs("/vol/jobs", exist_ok=True)
         self.engine = SDXLEngine()
         # Pre-load default model in CPU RAM for fast first request
         self.engine._load_model_pipeline(DEFAULT_MODEL, defer_gpu_move=True)
@@ -497,6 +510,109 @@ class Model:
             prompt=prompt, model_name=model_name, negative_prompt=negative_prompt,
             steps=steps, cfg=cfg, scheduler=scheduler, width=width, height=height
         )
+
+    @modal.method()
+    def process_job(self, job_id: str, input_data: JobInput):
+        """Background task for async generation."""
+        import time
+        
+        # 1. Update status to generating
+        jobs[job_id] = {"status": "generating", "updated_at": time.time(), "job_id": job_id}
+        
+        try:
+            # 2. Run inference
+            # Logic to handle aspect ratio -> width/height if needed
+            width, height = input_data.width, input_data.height
+            if input_data.aspect_ratio:
+                 # Simple aspect ratio mapping
+                 ar_map = {
+                     "1:1": (1024, 1024),
+                     "16:9": (1344, 768), 
+                     "9:16": (768, 1344),
+                     "21:9": (1536, 640),
+                     "9:21": (640, 1536),
+                     "3:2": (1216, 832),
+                     "2:3": (832, 1216),
+                     "4:5": (896, 1088),
+                     "5:4": (1088, 896)
+                 }
+                 width, height = ar_map.get(input_data.aspect_ratio, (1024, 1024))
+
+            # Ensure minimal dimensions
+            width = width or 1024
+            height = height or 1024
+
+            image_bytes = self.engine.generate(
+                prompt=input_data.prompt,
+                model_name=input_data.model,
+                negative_prompt=input_data.negative_prompt,
+                steps=input_data.steps,
+                cfg=input_data.cfg,
+                scheduler=input_data.scheduler,
+                width=width,
+                height=height
+            )
+            
+            # 3. Save to Volume
+            with open(f"/vol/jobs/{job_id}.png", "wb") as f:
+                f.write(image_bytes)
+            model_volume.commit()
+            
+            # 4. Update status to completed
+            jobs[job_id] = {"status": "completed", "updated_at": time.time(), "job_id": job_id}
+            
+            # 5. Webhook (Simple implementation)
+            if input_data.webhook_url:
+                import requests
+                try:
+                    requests.post(input_data.webhook_url, json={"job_id": job_id, "status": "completed"}, timeout=5)
+                except Exception as e:
+                    print(f"Webhook failed: {e}")
+
+        except Exception as e:
+            print(f"Job {job_id} failed: {e}")
+            jobs[job_id] = {"status": "failed", "error": str(e), "updated_at": time.time(), "job_id": job_id}
+            if input_data.webhook_url:
+                import requests
+                try:
+                    requests.post(input_data.webhook_url, json={"job_id": job_id, "status": "failed", "error": str(e)}, timeout=5)
+                except Exception:
+                    pass
+
+    @modal.fastapi_endpoint(method="POST", docs=True)
+    def generate_async(self, item: JobInput):
+        """Submit a new generation job."""
+        import time
+        import uuid
+        
+        job_id = str(uuid.uuid4())
+        jobs[job_id] = {"status": "queued", "updated_at": time.time(), "job_id": job_id}
+        
+        # Spawn the background task
+        self.process_job.spawn(job_id, item)
+        
+        return JobSubmitResponse(job_id=job_id, status="queued")
+
+    @modal.fastapi_endpoint(method="GET", docs=True)
+    def get_job_result(self, job_id: str):
+        """Poll job status or get result."""
+        from fastapi import Response, HTTPException
+        
+        job_data = jobs.get(job_id)
+        if not job_data:
+            raise HTTPException(status_code=404, detail="Job not found")
+        
+        if job_data["status"] == "completed":
+            # Return image
+            try:
+                with open(f"/vol/jobs/{job_id}.png", "rb") as f:
+                    image_bytes = f.read()
+                return Response(content=image_bytes, media_type="image/png")
+            except FileNotFoundError:
+                 # Fallback if file missing but marked completed
+                 return JobStatusData(**job_data)
+        else:
+            return JobStatusData(**job_data)
 
 @app.local_entrypoint()
 def main():
