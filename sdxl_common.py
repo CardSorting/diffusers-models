@@ -33,7 +33,7 @@ def build_image(python_version="3.10"):
     """
     return (
         modal.Image.from_registry("nvidia/cuda:12.4.0-devel-ubuntu22.04", add_python=python_version)
-        .env({"TORCH_CUDNN_V8_API_ENABLED": "1"})
+        .env({"TORCH_CUDNN_V8_API_ENABLED": "1", "PYTHONPATH": "/root"})
         .apt_install("libgl1", "libglib2.0-0", "git")
         .pip_install("numpy", "Cython", "setuptools", "wheel", "packaging", "ninja")
         .pip_install("torch==2.4.0", "torchvision==0.19.0", index_url="https://download.pytorch.org/whl/cu124")
@@ -49,6 +49,7 @@ def build_image(python_version="3.10"):
         .run_commands("pip install basicsr realesrgan --no-build-isolation")
         .add_local_file("nova_utils.py", "/root/nova_utils.py")
         .add_local_file("models.py", "/root/models.py")
+        .add_local_file("sdxl_common.py", "/root/sdxl_common.py")
     )
 
 def log_resource_usage(tag: str = ""):

@@ -6,8 +6,8 @@ This API provides high-throughput, fault-tolerant text-to-image generation using
 
 | Tier | Description | Base URL |
 |------|-------------|----------|
-| **A10G** | Standard, Cost-Effective | `https://mariecoderinc--sdxl-multi-model-a10g-model-fastapi-app.modal.run` |
-| **H100** | High Performance, Low Latency | `https://mariecoderinc--sdxl-multi-model-h100-model-fastapi-app.modal.run` |
+| **A10G** | Standard, Cost-Effective | `https://mariecoderinc--sdxl-multi-model-a10g-model-web.modal.run` |
+| **H100** | High Performance, Low Latency | `https://mariecoderinc--sdxl-multi-model-h100-model-web.modal.run` |
 
 ---
 
@@ -108,8 +108,8 @@ import requests
 import time
 
 # Choose your tier
-BASE_URL = "https://mariecoderinc--sdxl-multi-model-h100-model-fastapi-app.modal.run"
-# BASE_URL = "https://mariecoderinc--sdxl-multi-model-a10g-model-fastapi-app.modal.run"
+BASE_URL = "https://mariecoderinc--sdxl-multi-model-h100-model-web.modal.run"
+# BASE_URL = "https://mariecoderinc--sdxl-multi-model-a10g-model-web.modal.run"
 
 def generate_image(prompt):
     # 1. Submit

@@ -52,15 +52,45 @@ async def status_page():
     </html>
     """
 
-@web_app.post("/generate", response_model=JobSubmitResponse)
+def log_exception(msg):
+    try:
+        with open("/vol/debug.log", "a") as f:
+            f.write(f"{time.ctime()}: {msg}\n")
+    except Exception:
+        pass
+
+@web_app.get("/ping")
+async def ping():
+    return "pong"
+
+@web_app.get("/logs")
+async def get_logs():
+    try:
+        if os.path.exists("/vol/debug.log"):
+            with open("/vol/debug.log", "r") as f:
+                return Response(content=f.read(), media_type="text/plain")
+        return "No logs"
+    except Exception as e:
+        return str(e)
+
+@web_app.post("/generate")
 async def generate_async(item: JobInput):
     """Submit a new generation job."""
+    log_exception(f"Received job request for prompt: {item.prompt}")
     job_id = str(uuid.uuid4())
-    jobs[job_id] = {"status": "queued", "updated_at": time.time(), "job_id": job_id}
-    
-    # Spawn background task
-    Model.process_job.spawn(job_id, item)
-    return JobSubmitResponse(job_id=job_id, status="queued")
+    try:
+        jobs[job_id] = {"status": "queued", "updated_at": time.time(), "job_id": job_id}
+        
+        # Spawn background task
+        log_exception(f"Spawning job {job_id}")
+        Model().process_job.spawn(job_id, item)
+        log_exception(f"Spawned job {job_id}")
+        return JobSubmitResponse(job_id=job_id, status="queued")
+    except Exception as e:
+        import traceback
+        err = traceback.format_exc()
+        log_exception(f"Error: {err}")
+        return JSONResponse(status_code=500, content={"error": str(e), "traceback": err})
 
 @web_app.get("/result/{job_id}")
 async def get_job_result(job_id: str):
@@ -212,5 +242,5 @@ class Model:
                     pass
 
     @modal.asgi_app()
-    def fastapi_app(self):
+    def web(self):
         return web_app
