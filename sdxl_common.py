@@ -22,7 +22,10 @@ MODELS = {
     "ani-detox": "aniDetox_sketchsmith.safetensors",
     "animij-v7": "animij_v7.safetensors",
     "swijtspot-no1": "swijtspot_no1.safetensors",
-    "wai-illustrious": "waiIllustriousSDXL_v160.safetensors"
+    "wai-illustrious": "waiIllustriousSDXL_v160.safetensors",
+    "hassaku-xl": "hassakuXLIllustrious_v34.safetensors",
+    "rin-anime-blend": "rinAnimeBlendArblend_v30.safetensors",
+    "rin-anime-popcute": "rinAnimepopcute_v30.safetensors"
 }
 
 DEFAULT_MODEL = "wai-illustrious"

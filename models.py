@@ -13,7 +13,10 @@ class InferenceParams(BaseModel):
         "ani-detox", 
         "animij-v7", 
         "swijtspot-no1", 
-        "wai-illustrious"
+        "wai-illustrious",
+        "hassaku-xl",
+        "rin-anime-blend",
+        "rin-anime-popcute"
     ] = DEFAULT_MODEL
     negative_prompt: str = ""
     steps: int = Field(30, ge=1, le=100)

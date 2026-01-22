@@ -244,3 +244,53 @@ class Model:
     @modal.asgi_app()
     def web(self):
         return web_app
+
+@app.local_entrypoint()
+def sync():
+    """Synchronize local models with Modal volume."""
+    import os
+    import time
+    import subprocess
+    
+    print("\n[Sync] Starting model synchronization...")
+    
+    # Get files currently in volume
+    try:
+        print("[Sync] Fetching remote file list...")
+        remote_files = set()
+        for entry in model_volume.listdir("/"):
+            remote_files.add(entry.path)
+        print(f"[Sync] Found {len(remote_files)} files in volume.")
+    except Exception as e:
+        print(f"[Sync] Error listing volume: {e}")
+        remote_files = set()
+
+    required_files = set(MODELS.values())
+    missing_files = required_files - remote_files
+    
+    if not missing_files:
+        print("[Sync] All models are already synchronized!")
+        return
+
+    print(f"[Sync] {len(missing_files)} models need to be uploaded: {list(missing_files)}")
+    
+    for filename in missing_files:
+        local_path = filename 
+        if os.path.exists(local_path):
+            size_gb = os.path.getsize(local_path) / (1024**3)
+            print(f"[Sync] Uploading {filename} ({size_gb:.2f} GB) via CLI...")
+            start_time = time.time()
+            try:
+                # Use Modal CLI for robust upload from local entrypoint
+                subprocess.run(["modal", "volume", "put", "sdxl-model-volume", local_path], check=True)
+                duration = time.time() - start_time
+                speed = size_gb * 1024 / duration if duration > 0 else 0
+                print(f"[Sync] Successfully uploaded {filename} in {duration:.2f}s ({speed:.1f} MB/s).")
+            except subprocess.CalledProcessError as e:
+                print(f"[Sync] Failed to upload {filename} via CLI: {e}")
+            except Exception as e:
+                print(f"[Sync] Unexpected error uploading {filename}: {e}")
+        else:
+            print(f"[Sync] Warning: Missing model {filename} not found locally at {os.path.abspath(local_path)}.")
+
+    print("[Sync] Synchronization complete.\n")
