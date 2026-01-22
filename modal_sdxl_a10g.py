@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, validator
 from models import InferenceParams
 from fastapi import FastAPI, Request, Response, HTTPException
 from fastapi.responses import HTMLResponse
+import nova_utils
 
 # Constants
 LOCK_TIMEOUT = 1800 # 30 mins for migration lock
@@ -382,6 +383,29 @@ class SDXLEngine:
                                 print(f"[Migration] Warning: Could not spawn background migration: {error_detail}")
                                 print(f"[Migration] Traceback: {traceback_str}")
             
+            # Model-specific config processing via nova_utils
+            config = nova_utils.get_model_config(model_name, prompt, negative_prompt)
+            prompt = config["prompt"]
+            negative_prompt = config["negative_prompt"]
+            
+            # If the model has specific "locked" requirements, nova_utils will provide them
+            # For general models, we keep user values if provided
+            if model_name == "hassaku-xl":
+                # Lock Hassaku-XL to its recommended settings
+                steps = config.get("steps", steps)
+                cfg = config.get("cfg", cfg)
+                scheduler = config.get("scheduler", scheduler)
+                width = config.get("width", width)
+                height = config.get("height", height)
+            else:
+                # For other models, use nova_utils defaults if user didn't specify
+                steps = steps or config.get("steps", 30)
+                cfg = cfg or config.get("cfg", 7.0)
+                # Validation for general SDXL resolutions if width/height are partially provided
+                if width and height:
+                    # Optional: validate if they are in the recommended SDXL list
+                    pass
+
             if scheduler == "Euler a":
                 self.pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(self.pipe.scheduler.config)
             elif scheduler == "DPM++ 2M Karras":

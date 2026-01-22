@@ -31,6 +31,22 @@ This API provides high-throughput, fault-tolerant text-to-image generation using
 
 ---
 
+## Model-Specific Behaviors
+
+Some models have specific optimizations and "locked" parameters to ensure the best possible quality based on their training data:
+
+### `hassaku-xl`
+To ensure optimal results for Hassaku Illustrious, the following overrides are applied automatically:
+- **Locked Resolution**: Always forced to **832 x 1216** (most recommended resolution).
+- **Locked CFG**: Set to **6.0**.
+- **Locked Scheduler**: Set to **Euler a**.
+- **Prompt Cleaning**: 
+  - **Highres tags removal**: The tag `highres` is automatically removed from the prompt as it was not used in training.
+  - **Franchise tags removal**: Franchise-related tags in parentheses (e.g., `(re:zero)`) are removed.
+  - **Negative Prompt**: The tag `signature` is automatically added to the negative prompt to prevent visual artifacts.
+
+---
+
 ## 1. Submit Generation Job
 **Endpoint:** `POST /generate`
 

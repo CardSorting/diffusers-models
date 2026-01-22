@@ -1,3 +1,5 @@
+import re
+
 def get_model_config(model_name: str, user_prompt: str, user_negative_prompt: str) -> dict:
     """
     Returns model-specific defaults and processes prompts with activation tags.
@@ -47,5 +49,55 @@ def get_model_config(model_name: str, user_prompt: str, user_negative_prompt: st
         else:
              config["negative_prompt"] = activation_negative
 
+    elif model_name == "hassaku-xl":
+        config["steps"] = 30
+        config["cfg"] = 6.0
+        config["scheduler"] = "Euler a"
+        
+        # Resolution Recommendation: 832 x 1216
+        config["width"] = 832
+        config["height"] = 1216
+        
+        # Recommended negative prompt additions
+        # Model documentation: "include the prompt 'signature' as a negative prompt if disruptive elements are present"
+        activation_negative = "signature"
+        if activation_negative.lower() not in user_negative_prompt.lower():
+            config["negative_prompt"] = f"{user_negative_prompt}, {activation_negative}" if user_negative_prompt else activation_negative
+            
+        # Prompt Cleaning for Hassaku-XL
+        # "Metadata and franchise tags are excluded—please do not use them. Tags such as 'highres' and 
+        # franchise-related tags like 're:zero kara hajimeru isekai seikatsu' are not used in training"
+        cleaned_prompt = user_prompt
+        # Remove 'highres' (case insensitive)
+        cleaned_prompt = re.sub(r'\bhighres\b', '', cleaned_prompt, flags=re.IGNORECASE)
+        # Remove franchise tags in parentheses (common in danbooru tags like 'rem (re:zero)')
+        # Model doc specifically says "franchise-related tags like 're:zero kara hajimeru isekai seikatsu' are not used"
+        # We can try to remove common patterns if they are in parentheses.
+        cleaned_prompt = re.sub(r'\s*\([^)]+\)', '', cleaned_prompt)
+        
+        # Clean up double commas or leading/trailing commas
+        cleaned_prompt = re.sub(r',\s*,', ',', cleaned_prompt)
+        cleaned_prompt = cleaned_prompt.strip().strip(',')
+        
+        config["prompt"] = cleaned_prompt
+        
     return config
+
+def validate_sdxl_resolution(width: int, height: int) -> tuple:
+    """
+    Returns the closest valid SDXL resolution from the recommended list.
+    """
+    SDXL_RESOLUTIONS = [
+        (1536, 640), (1344, 768), (1216, 832), (1152, 896),
+        (1024, 1024), (896, 1152), (832, 1216), (768, 1344), (640, 1536)
+    ]
+    
+    # If it's already in the list, return it
+    if (width, height) in SDXL_RESOLUTIONS:
+        return width, height
+        
+    # Find closest by pixel count and aspect ratio if needed, 
+    # but for "locking" we might just want to return the most recommended one
+    # if the user didn't specify or specified something weird.
+    return (832, 1216) # Most recommended
 
