@@ -40,7 +40,7 @@ def test_models():
             continue
 
         # 2. Poll Result
-        poll_url = f"{BASE_URL}/jobs/{job_id}"
+        poll_url = f"{BASE_URL}/result/{job_id}"
         start_poll = time.time()
         completed = False
         

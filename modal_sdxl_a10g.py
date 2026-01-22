@@ -599,6 +599,7 @@ class Model:
             return {"job_id": job_id, "status": "queued"}
             
         @web.get("/jobs/{job_id}")
+        @web.get("/result/{job_id}")
         async def job_status(job_id: str):
             job = jobs.get(job_id)
             if not job:

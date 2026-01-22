@@ -8,8 +8,26 @@ This API provides high-throughput, fault-tolerant text-to-image generation using
 
 | Tier | Application | Base URL |
 |------|-------------|----------|
-| **A10G** | `app_a10g.py` | `https://mariecoderinc--sdxl-multi-model-a10g-model-web-app.modal.run` |
-| **H100** | `app.py` | `https://mariecoderinc--zit-h100-stable-fastapi-app.modal.run` |
+| **A10G** | `modal_sdxl_a10g.py` | `https://mariecoderinc--sdxl-multi-model-a10g-model-web-app.modal.run` |
+| **H100** | `modal_sdxl_h100.py` | `https://mariecoderinc--sdxl-multi-model-h100-model-web.modal.run` |
+
+---
+
+## Available Models
+
+| Model ID | Description / Filename |
+|----------|------------------------|
+| `nova-furry-xl` | `novaFurryXL_ilV140.safetensors` |
+| `perfect-illustrious` | `perfectrsbmixIllustrious_definitivelambda.safetensors` |
+| `gray-color` | `graycolor_v17.safetensors` |
+| `scyrax-pastel` | `scyraxPastelCore_v121.safetensors` |
+| `ani-detox` | `aniDetox_sketchsmith.safetensors` |
+| `animij-v7` | `animij_v7.safetensors` |
+| `swijtspot-no1` | `swijtspot_no1.safetensors` |
+| `wai-illustrious` | `waiIllustriousSDXL_v160.safetensors` (Default) |
+| `hassaku-xl` | `hassakuXLIllustrious_v34.safetensors` |
+| `rin-anime-blend` | `rinAnimeBlendArblend_v30.safetensors` |
+| `rin-anime-popcute` | `rinAnimepopcute_v30.safetensors` |
 
 ---
 
@@ -21,8 +39,9 @@ Spawns a background task on the GPU. Returns immediately with a `job_id`.
 ### Request Body
 ```json
 {
-  "prompt": "Distal surrealism, neon amber lights, 8k resolution",
-  "steps": 9,               // Default: 9
+  "prompt": "1girl, solo, anime style, colorful",
+  "model": "wai-illustrious", // Options: "nova-furry-xl", "perfect-illustrious", "gray-color", "scyrax-pastel", "ani-detox", "animij-v7", "swijtspot-no1", "wai-illustrious", "hassaku-xl", "rin-anime-blend", "rin-anime-popcute"
+  "steps": 30,              // Default: 30
   "width": 1024,            // Default: 1024
   "height": 1024,           // Default: 1024
   "aspect_ratio": "16:9",   // Optional: Overrides width/height
@@ -42,7 +61,7 @@ Spawns a background task on the GPU. Returns immediately with a `job_id`.
 ---
 
 ## 2. Poll Status / Get Result
-**Endpoint:** `GET /result/{job_id}`
+**Endpoint:** `GET /result/{job_id}` (Alias: `GET /jobs/{job_id}`)
 
 Check the status of a job or retrieve the final image.
 

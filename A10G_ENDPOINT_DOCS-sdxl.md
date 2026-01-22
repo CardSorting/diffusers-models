@@ -31,10 +31,10 @@ curl -X POST "https://mariecoderinc--sdxl-multi-model-a10g-model-web-app.modal.r
 ```
 
 ### 2. Poll Status / Get Result
-**GET** `/jobs/{job_id}`
+**GET** `/result/{job_id}`
 
 ```bash
-curl "https://mariecoderinc--sdxl-multi-model-a10g-model-web-app.modal.run/jobs/550e8400..."
+curl "https://mariecoderinc--sdxl-multi-model-a10g-model-web-app.modal.run/result/550e8400..."
 ```
 
 - **If processing:** Returns JSON `{"status": "queued"}` or `{"status": "generating"}`.
@@ -63,7 +63,7 @@ def generate(prompt):
 
     # 2. Poll
     while True:
-        status_resp = requests.get(f"{API_URL}/jobs/{job_id}")
+        status_resp = requests.get(f"{API_URL}/result/{job_id}")
         
         # Check Content-Type to see if it's the image
         if status_resp.headers.get("content-type") == "image/png":
