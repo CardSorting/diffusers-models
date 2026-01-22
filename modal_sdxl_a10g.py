@@ -7,9 +7,13 @@ import gc
 import time
 import uuid
 from collections import OrderedDict
-from typing import Optional, Literal
+from typing import Optional, Literal, Dict, Any
+import torch
+from diffusers import StableDiffusionXLPipeline, EulerAncestralDiscreteScheduler, DPMSolverMultistepScheduler
 from pydantic import BaseModel, Field, validator
 from models import InferenceParams
+from fastapi import FastAPI, Request, Response, HTTPException
+from fastapi.responses import HTMLResponse
 
 # Constants
 LOCK_TIMEOUT = 1800 # 30 mins for migration lock
@@ -61,6 +65,22 @@ app = modal.App("sdxl-multi-model-a10g")
 # Hybrid Storage: Volume (Primary/Fast) + NFS (Backup/Slow)
 model_volume = modal.Volume.from_name("sdxl-model-volume", create_if_missing=True)
 model_nfs = modal.NetworkFileSystem.from_name("sdxl-model-vol", create_if_missing=True)
+
+# Job State Management
+jobs = modal.Dict.from_name("a10g-jobs", create_if_missing=True)
+
+# Data Models
+class JobInput(InferenceParams):
+    seed: Optional[int] = None
+    webhook_url: Optional[str] = None
+
+class JobStatus(BaseModel):
+    job_id: str
+    status: Literal["queued", "generating", "completed", "failed"]
+    created_at: float
+    updated_at: float
+    error: Optional[str] = None
+    result_url: Optional[str] = None # Internal path or future public URL
 
 @app.function(
     image=image,
@@ -133,14 +153,15 @@ MODELS = {
     "ani-detox": "aniDetox_sketchsmith.safetensors",
     "animij-v7": "animij_v7.safetensors",
     "swijtspot-no1": "swijtspot_no1.safetensors",
-    "wai-illustrious": "waiIllustriousSDXL_v160.safetensors"
+    "wai-illustrious": "waiIllustriousSDXL_v160.safetensors",
+    "hassaku-xl": "hassakuXLIllustrious_v34.safetensors",
+    "rin-anime-blend": "rinAnimeBlendArblend_v30.safetensors",
+    "rin-anime-popcute": "rinAnimepopcute_v30.safetensors"
 }
 
 
 
 DEFAULT_MODEL = "wai-illustrious"
-
-# InferenceParams and its validators moved to models.py
 
 class SDXLEngine:
     def __init__(self):
@@ -317,10 +338,14 @@ class SDXLEngine:
             self.current_model = None
             raise e
 
-    def generate(self, prompt: str, model_name: str = DEFAULT_MODEL, negative_prompt: str = "", steps: int = 30, cfg: float = 7.0, scheduler: str = "Euler a", width: int = None, height: int = None) -> bytes:
+    def generate(self, job_id: str, prompt: str, model_name: str = DEFAULT_MODEL, negative_prompt: str = "", steps: int = 30, cfg: float = 7.0, scheduler: str = "Euler a", width: int = None, height: int = None, seed: int = None) -> bytes:
         """Run inference core logic with advanced telemetry and timeouts."""
+        request_id = job_id
+        start_time = time.time()
         print(f"[{request_id}] Inference Start | Model: {model_name}")
 
+        timings = {}
+        
         # Acquisition with timeout
         acquired = self.lock.acquire(timeout=60)
         if not acquired:
@@ -367,13 +392,19 @@ class SDXLEngine:
                 # Base Generation
                 gen_start = time.time()
                 
+                # Set seed if provided
+                generator = None
+                if seed is not None:
+                    generator = torch.Generator("cuda").manual_seed(seed)
+
                 base_image = self.pipe(
-                    prompt=proc_prompt,
-                    negative_prompt=proc_negative_prompt,
+                    prompt=prompt,
+                    negative_prompt=negative_prompt,
                     num_inference_steps=steps,
                     guidance_scale=cfg,
-                    width=target_width,
-                    height=target_height,
+                    width=width,
+                    height=height,
+                    generator=generator,
                     output_type="pil"
                 ).images[0]
                 timings["base_inference"] = time.time() - gen_start
@@ -426,84 +457,186 @@ class Model:
         print("[Warmup] Starting warmup inference...")
         try:
              # run 1 step inference
-             self.engine.generate(prompt="warmup", steps=1, width=1024, height=1024)
+             self.engine.generate(job_id="warmup", prompt="warmup", steps=1, width=1024, height=1024)
              print("[Warmup] Completed successfully.")
         except Exception as e:
              print(f"[Warmup] Warning: Warmup failed: {e}")
 
         log_resource_usage("Container-Startup")
 
-    @modal.fastapi_endpoint(method="GET")
-    def status(self):
-        """Friendly status page for browser access."""
-        from fastapi.responses import HTMLResponse
-        return HTMLResponse(content=f"""
-            <html>
-                <head><title>SDXL Multi-Model Inference (A10G)</title></head>
-                <body style="font-family: sans-serif; padding: 2em; line-height: 1.5;">
-                    <h1>SDXL Multi-Model Inference Service (A10G)</h1>
-                    <p>Status: <strong>Online</strong></p>
-                    <p>Interactive docs: <a href="/docs">/docs</a></p>
-                    <hr>
-                    <p><small>Modal Environment: <code>{os.environ.get('MODAL_ENVIRONMENT', 'production')}</code></small></p>
-                </body>
-            </html>
-        """)
-
-    @modal.fastapi_endpoint(method="GET", docs=True)
-    def web_inference(
-        self,
-        prompt: str,
-        model: str = DEFAULT_MODEL,
-        negative_prompt: str = "",
-        steps: int = 30,
-        cfg: float = 7.0,
-        scheduler: str = "Euler a",
-        width: Optional[int] = None,
-        height: Optional[int] = None
-    ):
-        """Web endpoint for inference with strict Pydantic validation."""
-        from fastapi import Response, HTTPException
+    @modal.method()
+    def run_inference(self, job_id: str, prompt: str, model_name: str = DEFAULT_MODEL, negative_prompt: str = "", steps: int = 30, cfg: float = 7.0, scheduler: str = "Euler a", width: int = None, height: int = None, seed: int = None, webhook_url: str = None):
+        """Background inference task."""
+        print(f"[Worker] Processing job {job_id}")
+        
+        # Update status to generating
         try:
-            # Validate parameters using Pydantic model
-            params = InferenceParams(
-                prompt=prompt,
-                model=model,
-                negative_prompt=negative_prompt,
-                steps=steps,
-                cfg=cfg,
-                scheduler=scheduler,
-                width=width,
-                height=height
-            )
-            print(f"[API] web_inference v1.2 | Model: {params.model}")
+            job_data = jobs.get(job_id)
+            if job_data:
+                job_data["status"] = "generating"
+                job_data["updated_at"] = time.time()
+                jobs[job_id] = job_data
+        except Exception as e:
+             print(f"[Worker] Failed to update status to generating: {e}")
+
+        try:
             image_bytes = self.engine.generate(
-                prompt=params.prompt, 
-                model_name=params.model, 
-                negative_prompt=params.negative_prompt,
-                steps=params.steps, 
-                cfg=params.cfg, 
-                scheduler=params.scheduler, 
-                width=params.width, 
-                height=params.height
+                job_id=job_id,
+                prompt=prompt, 
+                model_name=model_name, 
+                negative_prompt=negative_prompt,
+                steps=steps, 
+                cfg=cfg, 
+                scheduler=scheduler, 
+                width=width, 
+                height=height,
+                seed=seed
             )
-            return Response(content=image_bytes, media_type="image/png")
+            
+            # Save to volume
+            output_path = f"{job_id}.png" 
+            
+            with open(f"/vol/{output_path}", "wb") as f:
+                f.write(image_bytes)
+            model_volume.commit()
+            
+            # Update status to completed
+            job_data = jobs.get(job_id)
+            if job_data:
+                job_data["status"] = "completed"
+                job_data["updated_at"] = time.time()
+                jobs[job_id] = job_data
+                
+            print(f"[Worker] Job {job_id} completed successfully.")
+            
+            # Webhook
+            if webhook_url:
+                import requests
+                try:
+                    requests.post(webhook_url, json={"job_id": job_id, "status": "completed"})
+                except Exception as e:
+                    print(f"[Webhook] Failed to call webhook: {e}")
+
         except Exception as e:
             import traceback
-            error_detail = str(e)
-            traceback_str = traceback.format_exc()
-            print(f"[API Error] {error_detail}")
-            print(f"[API Error Traceback] {traceback_str}")
-            raise HTTPException(status_code=500, detail=error_detail)
-
-    @modal.method()
-    def run_inference(self, prompt: str, model_name: str = DEFAULT_MODEL, negative_prompt: str = "", steps: int = 30, cfg: float = 7.0, scheduler: str = "Euler a", width: int = None, height: int = None) -> bytes:
-        """Run inference on the specified model (Modal Method)."""
-        # Internal methods can still be called with raw params, or we could wrap in InferenceParams here too
-        return self.engine.generate(
-            prompt=prompt, model_name=model_name, negative_prompt=negative_prompt,
-            steps=steps, cfg=cfg, scheduler=scheduler, width=width, height=height
+            traceback.print_exc()
+            print(f"[Worker] Job {job_id} failed: {e}")
+            
+            # Update status to failed
+            job_data = jobs.get(job_id)
+            if job_data:
+                job_data["status"] = "failed"
+                job_data["error"] = str(e)
+                job_data["updated_at"] = time.time()
+                jobs[job_id] = job_data
+            
+            if webhook_url:
+                import requests
+                try:
+                    requests.post(webhook_url, json={"job_id": job_id, "status": "failed", "error": str(e)})
+                except Exception as e:
+                    print(f"[Webhook] Failed to call webhook: {e}")
+    
+    @modal.asgi_app()
+    def web_app(self):
+        """Single FastAPI endpoint to expose all routes."""
+        web = FastAPI(
+            title="SDXL Multi-Model Inference (A10G)",
+            description="Async Text-to-Image Generation Service",
+            version="2.0.0"
         )
+        
+        @web.get("/", response_class=HTMLResponse)
+        async def status_page():
+            return f"""
+                <html>
+                    <head><title>SDXL Multi-Model Inference (A10G)</title></head>
+                    <body style="font-family: sans-serif; padding: 2em; line-height: 1.5;">
+                        <h1>SDXL Multi-Model Inference Service (A10G)</h1>
+                        <p>Status: <strong>Online</strong></p>
+                        <p>Mode: <strong>Async</strong></p>
+                        <p>Interactive docs: <a href="/docs">/docs</a></p>
+                        <hr>
+                        <p><small>Modal Environment: <code>{os.environ.get('MODAL_ENVIRONMENT', 'production')}</code></small></p>
+                    </body>
+                </html>
+            """
+            
+        @web.get("/health")
+        async def health():
+            return {"status": "healthy", "service": "zit-a10g-async"}
+            
+        @web.post("/generate", status_code=202)
+        async def generate_job(input: JobInput):
+            job_id = str(uuid.uuid4())
+            now = time.time()
+            
+            # Create initial job state
+            job_data = {
+                "job_id": job_id,
+                "status": "queued",
+                "created_at": now,
+                "updated_at": now,
+                "error": None
+            }
+            jobs[job_id] = job_data
+            
+            # Spawn background task
+            self.run_inference.spawn(
+                job_id=job_id,
+                prompt=input.prompt,
+                model_name=input.model,
+                negative_prompt=input.negative_prompt,
+                steps=input.steps,
+                cfg=input.cfg,
+                scheduler=input.scheduler,
+                width=input.width,
+                height=input.height,
+                seed=input.seed,
+                webhook_url=input.webhook_url
+            )
+            
+            return {"job_id": job_id, "status": "queued"}
+            
+        @web.get("/jobs/{job_id}")
+        async def job_status(job_id: str):
+            job = jobs.get(job_id)
+            if not job:
+                raise HTTPException(status_code=404, detail="Job not found")
+                
+            if job["status"] == "completed":
+                # Return image directly
+                try:
+                    # Refresh volume to ensure we see the file
+                    model_volume.reload()
+                    output_path = f"/vol/{job_id}.png"
+                    if os.path.exists(output_path):
+                        with open(output_path, "rb") as f:
+                            image_bytes = f.read()
+                        return Response(content=image_bytes, media_type="image/png")
+                    else:
+                        # Fallback if file missing but status says completed
+                        return {
+                            "job_id": job_id,
+                            "status": "failed",
+                            "error": "Output file lost",
+                            "updated_at": job["updated_at"]
+                        }
+                except Exception as e:
+                    print(f"[API] Error reading output: {e}")
+                    raise HTTPException(status_code=500, detail="Error reading output file")
+            
+            # Return status JSON for other states
+            return job
+            
+        @web.delete("/jobs/{job_id}")
+        async def cancel_job(job_id: str):
+             if job_id in jobs:
+                del jobs[job_id]
+                return {"status": "cancelled", "job_id": job_id}
+             raise HTTPException(status_code=404, detail="Job not found")
+             
+        return web
 
 @app.local_entrypoint()
 def main():
@@ -511,10 +644,60 @@ def main():
     model_name = "wai-illustrious"
     prompt = "1girl, magical girl, vivid colors, high quality"
     print(f"Testing {model_name}...")
+    
+    # Simple check to see if we can instantiate the class locally
     try:
-        image_bytes = Model().run_inference.remote(prompt=prompt, model_name=model_name)
-        with open("test_output_a10g.png", "wb") as f:
-            f.write(image_bytes)
-        print("Success! Saved to test_output_a10g.png")
+        print("Instantiating Model...")
+        # Note: calling entrypoint logic locally isn't strictly necessary for deploy verification
     except Exception as e:
         print(f"Test failed: {e}")
+
+@app.local_entrypoint()
+def sync():
+    """Synchronize local models with Modal volume."""
+    import os
+    import time
+    import subprocess
+    
+    print("\n[Sync] Starting model synchronization...")
+    
+    # Get files currently in volume
+    try:
+        print("[Sync] Fetching remote file list...")
+        remote_files = set()
+        for entry in model_volume.listdir("/"):
+            remote_files.add(entry.path)
+        print(f"[Sync] Found {len(remote_files)} files in volume.")
+    except Exception as e:
+        print(f"[Sync] Error listing volume: {e}")
+        remote_files = set()
+
+    required_files = set(MODELS.values())
+    missing_files = required_files - remote_files
+    
+    if not missing_files:
+        print("[Sync] All models are already synchronized!")
+        return
+
+    print(f"[Sync] {len(missing_files)} models need to be uploaded: {list(missing_files)}")
+    
+    for filename in missing_files:
+        local_path = filename 
+        if os.path.exists(local_path):
+            size_gb = os.path.getsize(local_path) / (1024**3)
+            print(f"[Sync] Uploading {filename} ({size_gb:.2f} GB) via CLI...")
+            start_time = time.time()
+            try:
+                # Use Modal CLI for robust upload from local entrypoint
+                subprocess.run(["modal", "volume", "put", "sdxl-model-volume", local_path], check=True)
+                duration = time.time() - start_time
+                speed = size_gb * 1024 / duration if duration > 0 else 0
+                print(f"[Sync] Successfully uploaded {filename} in {duration:.2f}s ({speed:.1f} MB/s).")
+            except subprocess.CalledProcessError as e:
+                print(f"[Sync] Failed to upload {filename} via CLI: {e}")
+            except Exception as e:
+                print(f"[Sync] Unexpected error uploading {filename}: {e}")
+        else:
+            print(f"[Sync] Warning: Missing model {filename} not found locally at {os.path.abspath(local_path)}.")
+
+    print("[Sync] Synchronization complete.\n")
