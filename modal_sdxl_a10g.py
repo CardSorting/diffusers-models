@@ -295,9 +295,9 @@ class SDXLEngine:
                 use_safetensors=True
             )
             if not defer_gpu_move:
-                self.pipe.to("cuda")
-                self.pipe.unet.to(dtype=torch.float16)
-                self.pipe.vae.to(dtype=torch.float32) # Stability: Use fp32 for VAE to prevent NaNs
+                self.pipe.to("cuda", dtype=torch.float16)
+                # Keep VAE in float16 for consistency, upcast only if we hit NaNs
+                # self.pipe.vae.to(dtype=torch.float32) 
 
             # A10G Optimizations
             try:
