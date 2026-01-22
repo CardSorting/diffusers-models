@@ -6,8 +6,26 @@ This API provides high-throughput, fault-tolerant text-to-image generation using
 
 | Tier | Description | Base URL |
 |------|-------------|----------|
-| **A10G** | Standard, Cost-Effective | `https://mariecoderinc--sdxl-multi-model-a10g-model-web.modal.run` |
+| **A10G** | Standard, Cost-Effective | `https://mariecoderinc--sdxl-multi-model-a10g-model-web-app.modal.run` |
 | **H100** | High Performance, Low Latency | `https://mariecoderinc--sdxl-multi-model-h100-model-web.modal.run` |
+
+---
+
+## Available Models
+
+| Model ID | Description / Filename |
+|----------|------------------------|
+| `nova-furry-xl` | `novaFurryXL_ilV140.safetensors` |
+| `perfect-illustrious` | `perfectrsbmixIllustrious_definitivelambda.safetensors` |
+| `gray-color` | `graycolor_v17.safetensors` |
+| `scyrax-pastel` | `scyraxPastelCore_v121.safetensors` |
+| `ani-detox` | `aniDetox_sketchsmith.safetensors` |
+| `animij-v7` | `animij_v7.safetensors` |
+| `swijtspot-no1` | `swijtspot_no1.safetensors` |
+| `wai-illustrious` | `waiIllustriousSDXL_v160.safetensors` (Default) |
+| `hassaku-xl` | `hassakuXLIllustrious_v34.safetensors` |
+| `rin-anime-blend` | `rinAnimeBlendArblend_v30.safetensors` |
+| `rin-anime-popcute` | `rinAnimepopcute_v30.safetensors` |
 
 ---
 
@@ -19,8 +37,8 @@ Spawns a background task on the GPU. Returns immediately with a `job_id`.
 ### Request Body
 ```json
 {
-  "prompt": "Distal surrealism, neon amber lights, 8k resolution",
-  "model": "wai-illustrious",
+  "prompt": "1girl, solo, anime style, colorful",
+  "model": "wai-illustrious", // Options: "nova-furry-xl", "perfect-illustrious", "gray-color", "scyrax-pastel", "ani-detox", "animij-v7", "swijtspot-no1", "wai-illustrious", "hassaku-xl", "rin-anime-blend", "rin-anime-popcute"
   "steps": 30,              // Default: 30
   "width": 1024,            // Default: 1024
   "height": 1024,           // Default: 1024

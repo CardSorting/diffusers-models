@@ -93,6 +93,7 @@ async def generate_async(item: JobInput):
         return JSONResponse(status_code=500, content={"error": str(e), "traceback": err})
 
 @web_app.get("/result/{job_id}")
+@web_app.get("/jobs/{job_id}")
 async def get_job_result(job_id: str):
     """Poll job status or get result."""
     job_data = jobs.get(job_id)
